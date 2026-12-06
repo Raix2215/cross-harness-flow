@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { atomic } from './mailbox.js';
 import { get, idle, prompt, controlDelays, transient, missing, hasDraft, inputPosition, notifyTyping } from './herdr.js';
 import { batchEntry, note, wake } from './protocol.js';
-import { FlowError, invalid, pendingDeliveryStates, routeKey, seconds, terminal, type Agent, type Delivery, type EventType, type ProgressProbe, type Recipient, type Route, type Task } from './types.js';
+import { FlowError, invalid, pendingDeliveryStates, routeKey, seconds, terminal, type Agent, type Delivery, type EventType, type ProgressProbe, type Recipient, type Route, type Task, type WaitingReason } from './types.js';
 import type { Store } from './store.js';
 
 const priority:Record<EventType,number>={result:5,interrupted:4,settled_no_reply:4,quota_exhausted:4,pane_gone:4,blocked:3,stalled:2,progress:1,fallback_switched:1,scheduled_retry:1,handed_off:1};
@@ -16,15 +16,16 @@ const matchesRecipient=(e:Delivery,a:Agent)=> (!e.recipient.terminal||e.recipien
 export const sessionsEqual=(a?:{kind:string;value:string}|null,b?:{kind:string;value:string}|null) => !a || (!!b&&a.kind===b.kind&&a.value===b.value);
 export class DeliveryQueue {
   private doors=new Map<string,Promise<unknown>>();
+  private deferProbes=new Map<string,number>();
   private safeAfter=new Map<string,number>();
   private readySince=new Map<string,number>();
-  private input=new Map<string,{revision:number; since:number}>();
+  private input=new Map<string,{revision:number;since:number;firstNoDraftAt?:number}>();
   private typingNotified=new Set<string>();
   private focusDefer=['1','true'].includes(process.env.CHFLOW_FOCUS_DEFER??'');
   private deferRetryMs:number;
   constructor(private db:Store,private root:string,private debounce:number,private quiet:number,
     private revalidateResume:(e:Delivery)=>Promise<boolean>) {
-    this.deferRetryMs=seconds(process.env.CHFLOW_DEFER_RETRY_MS,Math.min(Math.max(this.quiet,200),5000),1,86400000);
+    this.deferRetryMs=seconds(process.env.CHFLOW_DEFER_RETRY_MS,Math.min(Math.max(this.quiet,200),2500),1,86400000);
   }
   private async enter<T>(key:string,fn:()=>Promise<T>){
     while(this.doors.has(key)) await this.doors.get(key)!.catch(()=>{});
@@ -32,9 +33,25 @@ export class DeliveryQueue {
     this.doors.set(key,result);
     try{return await result;}finally{this.doors.delete(key);}
   }
+  runExclusive<T>(r:Route,pane:string,fn:()=>Promise<T>):Promise<T>{
+    return this.enter(keyOf(r,pane),fn);
+  }
   inbox(route:Route,pane:string){
     const key=keyOf(route,pane);
     return this.db.events().filter(e=>recipientKey(e.recipient)===key);
+  }
+  waitingReason(e:Delivery,liveAgent?:{agent_status:string;live?:boolean}):WaitingReason{
+    if(!pending(e))return null;
+    if(e.state==='paused_by_operator'||this.paused(e.recipient))return 'operator_paused';
+    if(liveAgent?.live===false)return 'recipient_unreachable';
+    if(liveAgent&&!['idle','done'].includes(liveAgent.agent_status))return 'recipient_busy';
+    if(e.state==='deferred_user_typing')return 'user_typing';
+    if(e.state==='pending_unreachable')return 'recipient_unreachable';
+    return e.state==='queued'?'debounce':null;
+  }
+  isActivelyTyping(r:Route,pane:string,liveAgent?:{agent_status:string}):boolean{
+    return !!liveAgent&&['idle','done'].includes(liveAgent.agent_status)&&
+      (this.typingNotified.has(keyOf(r,pane))||this.inbox(r,pane).some(e=>e.state==='deferred_user_typing'));
   }
   pause(route:Route,pane:string){
     this.db.transaction(()=>{
@@ -120,9 +137,12 @@ export class DeliveryQueue {
     });
   }
   recover(){
-    for(const e of this.db.events()) if(e.state==='delivering') this.state(e,'pending_unreachable',Number.MAX_SAFE_INTEGER);
+    for(const e of this.db.events())if(e.state==='delivering'){
+      if(this.correctedFailure(e))this.state(e,'delivery_unknown');
+      else this.state(e,'pending_unreachable',Number.MAX_SAFE_INTEGER);
+    }
   }
-  enqueue(t:Task,type:EventType,status:string,detail?:string,paths:{out?:string;diag?:string;seq?:number;probe?:ProgressProbe}={}){
+  enqueue(t:Task,type:EventType,status:string,detail?:string,paths:{out?:string;diag?:string;seq?:number;probe?:ProgressProbe;late_corrected?:boolean}={}){
     if(!t.caller) return;
     const candidates=this.db.events(false,t.task).filter(e=>e.state!=='delivering'&&e.type!=='handed_off');
     if(candidates.some(e=>e.attempt===t.attempt&&priority[e.type]>priority[type])) return;
@@ -147,6 +167,11 @@ export class DeliveryQueue {
     const entry=this.db.event(e.event_id);
     return pending(entry)&&recipientKey(entry.recipient)===recipientKey(e.recipient)?entry:undefined;
   }
+  private correctedFailure(e:Delivery){
+    if(e.type!=='result'||e.status!=='failed')return false;
+    const t=this.db.task(e.task);
+    return !!t?.late_corrected&&t.attempt===e.attempt&&t.state==='succeeded';
+  }
   private async accept(e:Delivery) {
     if(!this.current(e)) return false;
     if(e.type==='handed_off') return true;
@@ -161,6 +186,11 @@ export class DeliveryQueue {
       if(!this.current(e)) return false;
       if(a.terminal_id!==t.terminal || a.agent!==t.launch.kind || !sessionsEqual(t.session,a.agent_session)) {
         this.state(e,'superseded_by_identity_change'); return false;
+      }
+      if(e.status==='blocked(quota)'){
+        const current=this.db.task(t.task);
+        if(current?.attempt===e.attempt&&current.state==='blocked'&&current.block?.kind==='quota'&&a.agent_status!=='working')return true;
+        this.state(e,'superseded_by_human_unblock');return false;
       }
       if(a.agent_status!=='blocked'||a.state_change_seq!==e.seq) {
         this.state(e,a.agent_status!=='blocked'?'superseded_by_human_unblock':'superseded_by_new_state');return false;
@@ -185,12 +215,25 @@ export class DeliveryQueue {
     const groups=this.groups(this.db.events().filter(e=>pending(e)&&e.state!=='paused_by_operator'));
     for(const key of this.readySince.keys()) if(!groups.has(key)) this.readySince.delete(key);
     for(const key of this.input.keys()) if(!groups.has(key)) this.input.delete(key);
+    for(const key of this.deferProbes.keys()) if(!groups.has(key)) this.deferProbes.delete(key);
     for(const key of this.typingNotified) if(!groups.has(key)) this.typingNotified.delete(key);
     for(const key of this.safeAfter.keys()) if(!groups.has(key)&&this.safeAfter.get(key)!<now) this.safeAfter.delete(key);
     await Promise.all([...groups].map(([key,es])=>{
-      if(es.some(e=>e.nextAt!==undefined&&e.nextAt>now&&e.nextAt<Number.MAX_SAFE_INTEGER)){
-        this.readySince.delete(key);return;
+      if(es.some(e=>e.state==='deferred_user_typing'&&e.nextAt!==undefined&&e.nextAt>now&&e.nextAt<Number.MAX_SAFE_INTEGER)){
+        this.readySince.delete(key);
+        if(this.doors.has(key)||now<(this.deferProbes.get(key)??0))return;
+        this.deferProbes.set(key,now+500);
+        return this.enter(key,async()=>{
+          const {route,pane}=es[0].recipient;
+          if(this.db.isPaused(route,pane))return;
+          const live=await get(route,pane).catch(()=>undefined);
+          if(live&&!idle(live)){
+            const matching=es.filter(e=>matchesRecipient(e,live));
+            if(matching.length)this.resetTyping(key,matching);
+          }
+        });
       }
+      this.deferProbes.delete(key);
       const due=es.filter(e=>(e.nextAt??0)<=now);
       return due.length?this.deliver(key,due):undefined;
     }));
@@ -215,23 +258,36 @@ export class DeliveryQueue {
       this.input.set(key,{revision:at.revision,since:now});
       await defer();return false;
     }
-    if(!before||before.revision!==at.revision){
-      this.input.set(key,{revision:at.revision,since:now});
-      if(before)await defer();
+    const firstNoDraftAt=before?.firstNoDraftAt??now;
+    const timedOut=now-firstNoDraftAt>=this.quiet*2;
+    if(!before||before.firstNoDraftAt===undefined){
+      this.input.set(key,{revision:at.revision,since:now,firstNoDraftAt});
       return false;
     }
-    if(now-before.since<this.quiet)return false;
+    const changed=at.revision!==before.revision;
+    if(!changed&&!timedOut&&now-before.since<this.quiet)return false;
     const draft=await hasDraft(route,pane);
     const after=await inputPosition(route,pane,agent.terminal_id);
     if(this.db.isPaused(route,pane))return false;
     if(!after.ready){this.input.delete(key);await defer();return false;}
     if(!after.focused){this.input.delete(key);this.typingNotified.delete(key);return true;}
-    if(draft||after.revision!==at.revision){
-      this.input.set(key,{revision:after.revision,since:Date.now()});
+    const changedDuringCheck=after.revision!==at.revision;
+    const newDraft=draft||(timedOut&&changedDuringCheck&&await hasDraft(route,pane));
+    if(newDraft||!timedOut&&(changed||changedDuringCheck)){
+      this.input.set(key,{revision:after.revision,since:Date.now(),firstNoDraftAt:newDraft?undefined:firstNoDraftAt});
       await defer();return false;
     }
     this.typingNotified.delete(key);
     return true;
+  }
+  private resetTyping(key:string,events:Delivery[]){
+    this.readySince.delete(key);
+    this.input.delete(key);
+    this.typingNotified.delete(key);
+    for(const e of events){
+      const current=this.current(e);
+      if(current?.state==='deferred_user_typing')this.state(current,'queued');
+    }
   }
   private async deliver(key:string,snapshot:Delivery[]){
     if(this.doors.has(key))return;
@@ -246,10 +302,13 @@ export class DeliveryQueue {
       const {recipient:r}=candidates[0];
       const a=await get(r.route,r.pane).catch((err:unknown)=>{
         if(this.paused(r))return undefined;
-        for(const e of candidates.filter(e=>this.current(e))) this.retry(e,err,false);
+        for(const e of candidates){
+          const current=this.current(e);
+          if(current&&current.state!=='deferred_user_typing')this.retry(current,err,false);
+        }
         return undefined;
       });
-      if(!a||!idle(a)){this.readySince.delete(key);return;}
+      if(!a||!idle(a)){this.resetTyping(key,candidates);return;}
       const matching=candidates.filter(e=>matchesRecipient(e,a));
       for(const e of candidates)if(!matchesRecipient(e,a))this.state(e,'pending_unreachable',Number.MAX_SAFE_INTEGER);
       if(!matching.length){this.readySince.delete(key);return;}
@@ -260,7 +319,8 @@ export class DeliveryQueue {
       if(Date.now()<Math.max(since+this.debounce,this.safeAfter.get(key)??0)) return;
       const checked=await Promise.all(matching.map(e=>this.accept(e)));
       const rc=await get(r.route,r.pane).catch(()=>undefined);
-      if(!rc||!idle(rc)||rc.state_change_seq!==a.state_change_seq||this.paused(r)) {this.readySince.delete(key);return;}
+      if(!rc||!idle(rc)){this.resetTyping(key,matching);return;}
+      if(rc.state_change_seq!==a.state_change_seq||this.paused(r)){this.readySince.delete(key);return;}
       const valid=matching.filter((e,i)=>checked[i]&&this.current(e));
       let events=valid.filter(e=>matchesRecipient(e,rc));
       for(const e of valid) if(!events.includes(e)) this.state(e,'pending_unreachable',Number.MAX_SAFE_INTEGER);
@@ -295,7 +355,10 @@ export class DeliveryQueue {
       this.safeAfter.set(key,Date.now()+this.debounce);
       return events.length;
     }catch(error){
-      for(const e of events)this.retry(e,error,true);
+      for(const e of events){
+        if(this.correctedFailure(e))this.state(e,'delivery_unknown');
+        else this.retry(e,error,true);
+      }
       if(operator)throw error;
       return 0;
     }

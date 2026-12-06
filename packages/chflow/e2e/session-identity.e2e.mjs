@@ -31,6 +31,11 @@ async function startUi(t, fx, args = []) {
   return {
     ...info,
     snapshot: async () => (await (await fetch(info.url + '/api/snapshot')).json()).data,
+    audit: async () => {
+      const r = await fetch(info.url + '/api/audit');
+      assert.equal(r.status, 200);
+      return (await r.json()).data.audit;
+    },
     action: async (action, target, opts = {}, status = 200) => {
       const r = await fetch(info.url + '/api/action', {
         method: 'POST',
@@ -76,7 +81,7 @@ test('E2E-37 session boundaries, override lifecycle, legacy migration, and contr
     });
 
     const keysBefore = fx.herdr.keys.filter(k => k.pane === paneId).length;
-    const h = await command(fx, ['health']);
+    const h = await command(fx, ['health', '--all-projects', '--include-audit']);
     await sleep(300);
     assert.equal(fx.herdr.keys.filter(k => k.pane === paneId).length, keysBefore,
       'Stale yolo auto_guard must never fire on a replacement session');
@@ -131,14 +136,17 @@ test('E2E-37 session boundaries, override lifecycle, legacy migration, and contr
     });
 
     const keysBefore = fx.herdr.keys.filter(k => k.pane === paneId).length;
-    const h = await command(fx, ['health']);
+    const h = await command(fx, ['health', '--all-projects']);
     await sleep(300);
     assert.equal(fx.herdr.keys.filter(k => k.pane === paneId).length, keysBefore);
     assert.equal(h.managed_panes.some(p => p.pane_id === paneId), false);
     const unm = h.unmanaged_live_agents.find(a => a.pane_id === paneId);
     assert.ok(unm);
     assert.equal(h.projects.find(p => p.project_id === unm.project_id)?.root, projB);
-    assert.equal(h.projects.some(p => p.project_id === projAId), false);
+    assert.ok(!h.projects.some(p => p.project_id === projAId && p.controllers.includes(paneId)));
+    const hot = await command(fx, ['health'], { cwd: projB });
+    assert.ok(!hot.projects.some(p => p.project_id === projAId));
+    assert.equal(hot.observed_sessions.find(p => p.pane_id === paneId)?.project_id, unm.project_id);
 
     // Confirm both stale and orphan project_overrides were purged from SQLite.
     const checkDb = new DatabaseSync(join(fx.stateDir, 'state.sqlite3'), { readOnly: true });
@@ -301,20 +309,21 @@ test('E2E-38 agy file edit confirmation prompts approve under both auto-workspac
   await api.action('adopt', agyPane, { perm: 'auto-workspace', attended: true });
   await api.action('set_perm', agyPane, { perm: 'auto-workspace' });
 
+  assert.equal((await api.snapshot()).audit, undefined);
   const keyCount = () => fx.herdr.keys.filter(k => k.pane === agyPane).length;
   const trigger = async (screen, expectApproved, expectedDetail) => {
     const before = keyCount();
-    const prevAudit = (await api.snapshot()).audit[0]?.id ?? 0;
+    const prevAudit = (await api.audit())[0]?.id ?? 0;
     const seq = fx.herdr.agents.get(agyPane).state_change_seq + 1;
     fx.herdr.setAgent(agyPane, { agent_status: 'blocked', screen, state_change_seq: seq });
     if (expectApproved) {
-      await eventually(async () => (await api.snapshot()).audit.some(
+      await eventually(async () => (await api.audit()).some(
         a => a.id > prevAudit && a.event === 'pane_auto_approved' && a.detail === agyPane + ' seq=' + seq,
       ), { message: 'Expected auto-approval for: ' + screen });
       assert.equal(keyCount(), before + 1);
       assert.deepEqual(fx.herdr.keys.filter(k => k.pane === agyPane).at(-1).keys, ['enter']);
     } else {
-      await eventually(async () => (await api.snapshot()).audit.some(
+      await eventually(async () => (await api.audit()).some(
         a => a.id > prevAudit && a.event === 'pane_auto_approve_skipped' && a.detail === agyPane + ' ' + expectedDetail,
       ), { message: 'Expected skip (' + expectedDetail + ') for: ' + screen });
       assert.equal(keyCount(), before);
@@ -347,7 +356,7 @@ test('E2E-38 agy file edit confirmation prompts approve under both auto-workspac
 });
 
 test('E2E-39 embedded agy adoption, manual folder controllers, project switching, and persistent project.yaml', { timeout: 90_000 }, async t => {
-  await t.test('embedded WebUI adopts agy cleanly as controller or worker, and projects manual sessions as observed controllers', async t => {
+  await t.test('embedded WebUI adopts agy cleanly as controller or worker, and lists ordinary manual sessions as observed', async t => {
     const fx = await createFixture(t, { env: { ...env, CHFLOW_UI_PORT: '0' } });
     const projDir = join(fx.root, 'manual-app');
     const otherDir = join(fx.root, 'other-app');
@@ -374,14 +383,15 @@ test('E2E-39 embedded agy adoption, manual folder controllers, project switching
       return body;
     };
 
-    // 1. Manual agy session auto-projects as an observed folder-level controller (zero-intrusion).
+    // 1. Manual agy session appears in the observed tray for its folder.
     const initial = await snap();
-    const obs = initial.controller_views.find(c => c.pane_id === agyPane);
-    assert.ok(obs, 'Manual session must auto-project into controller_views');
-    assert.equal(obs.observed, true);
-    assert.equal(obs.managed, false);
-    assert.equal(obs.live, true);
-    assert.equal(initial.projects.find(p => p.project_id === obs.project_id)?.root, projDir);
+    const obs = initial.observed_sessions.find(c => c.pane_id === agyPane);
+    assert.ok(obs, 'Manual session must appear in observed_sessions');
+    assert.equal(obs.agent_status, 'idle');
+    assert.ok(!initial.controller_views.some(c => c.pane_id === agyPane));
+    const folder = initial.projects.find(p => p.project_id === obs.project_id);
+    assert.equal(folder?.root, projDir);
+    assert.deepEqual(folder.controllers, []);
 
     // 2. Embedded WebUI default adopt on agy (perm=ask) succeeds without Pass --attended error; elevated perm without attended still blocked.
     await post('adopt', agyPane, { perm: 'yolo' }, 403);
@@ -392,6 +402,7 @@ test('E2E-39 embedded agy adoption, manual folder controllers, project switching
     const managedCtrl = afterCtrl.controller_views.find(c => c.pane_id === agyPane);
     assert.equal(managedCtrl.managed, true);
     assert.equal(managedCtrl.observed, false);
+    assert.ok(!afterCtrl.observed_sessions.some(p => p.pane_id === agyPane));
     assert.equal(afterCtrl.managed_panes.find(p => p.pane_id === agyPane).is_controller, true);
 
     // 3. Switching to elevated perm with attended=true succeeds and stays in controller column.
@@ -403,6 +414,7 @@ test('E2E-39 embedded agy adoption, manual folder controllers, project switching
     const afterWorker = await snap();
     assert.equal(afterWorker.managed_panes.find(p => p.pane_id === agyPane).is_controller, false);
     assert.equal(afterWorker.controller_views.some(c => c.pane_id === agyPane), false);
+    assert.ok(!afterWorker.observed_sessions.some(p => p.pane_id === agyPane));
 
     // 5. Explicit assign_project to custom ID + reset back to directory default.
     await post('assign_project', agyPane, { project: 'custom-target' });
@@ -414,13 +426,13 @@ test('E2E-39 embedded agy adoption, manual folder controllers, project switching
     assert.equal(reassigned.managed_panes.find(p => p.pane_id === agyPane).project_id, obs.project_id);
     assert.equal(reassigned.managed_panes.find(p => p.pane_id === agyPane).overridden_project, false);
 
-    // 6. Release returns pane to observed manual controller cleanly.
+    // 6. Release returns the live pane to the observed tray.
     await post('release_pane', agyPane, {});
     const afterRelease = await snap();
     assert.equal(afterRelease.managed_panes.some(p => p.pane_id === agyPane), false);
-    const obsAgain = afterRelease.controller_views.find(c => c.pane_id === agyPane);
-    assert.equal(obsAgain.observed, true);
-    assert.equal(obsAgain.managed, false);
+    const obsAgain = afterRelease.observed_sessions.find(c => c.pane_id === agyPane);
+    assert.equal(obsAgain?.project_id, obs.project_id);
+    assert.ok(!afterRelease.controller_views.some(p => p.pane_id === agyPane));
   });
 
   await t.test('persistent .chflow/project.yaml via WebUI and CLI auto-syncs roles and auto-discovers on fresh boot', async t => {
@@ -485,12 +497,13 @@ test('E2E-39 embedded agy adoption, manual folder controllers, project switching
     const subPane = 'w1:p73';
     fx.herdr.removeAgent(paneId);
     fx.herdr.addAgent(subPane, { agent: 'agy', cwd: subDir, foreground_cwd: subDir });
-    const freshHealth = await command(fx, ['health']);
+    const freshHealth = await command(fx, ['health', '--all-projects']);
     const proj = freshHealth.projects.find(p => p.project_id === 'my-repo');
     assert.ok(proj, 'Subdirectory session must auto-discover persisted my-repo');
     assert.equal(proj.source, 'config');
     assert.equal(proj.config_managed, true);
     assert.ok(freshHealth.roles.some(r => r.project_id === 'my-repo' && r.role === 'reviewer'));
-    assert.ok(freshHealth.controller_views.some(c => c.project_id === 'my-repo' && c.pane_id === subPane && c.observed === true));
+    assert.ok(freshHealth.observed_sessions.some(c => c.project_id === 'my-repo' && c.pane_id === subPane));
+    assert.ok(!freshHealth.controller_views.some(c => c.pane_id === subPane));
   });
 });

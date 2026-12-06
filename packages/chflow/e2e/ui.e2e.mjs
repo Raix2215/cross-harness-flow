@@ -114,7 +114,23 @@ async function snapshot(url) {
   const { status, body } = await jsonRequest(url, '/api/snapshot');
   assert.equal(status, 200, JSON.stringify(body));
   assert.equal(body.ok, true);
+  assert.equal(body.data.audit, undefined);
   return body.data;
+}
+
+async function audit(url, task) {
+  const query = task === undefined ? '' : '?task=' + encodeURIComponent(task);
+  const { status, body } = await jsonRequest(url, '/api/audit' + query);
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.equal(body.ok, true);
+  return body.data.audit;
+}
+
+async function queueHistory(url) {
+  const { status, body } = await jsonRequest(url, '/api/queue?all=1');
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.equal(body.ok, true);
+  return body.data.queue;
 }
 
 async function taskFile(ui, task, query, code = 200) {
@@ -147,11 +163,12 @@ test('E2E-15 Web UI leases, live SSE updates without read-screen, and bounded ma
   assert.deepEqual(first.tasks, []);
   assert.deepEqual(first.queue, []);
   assert.deepEqual(first.scheduled_retries, []);
-  assert.deepEqual(first.audit, []);
+  assert.equal(first.audit, undefined);
+  assert.deepEqual(await audit(ui.url), []);
   await stream.next(s => s.herdr === 'reachable', 'SSE did not include the initial Herdr discovery');
   assert.equal(first.route.socket, fx.socketPath);
   assert.equal(first.daemon.pid, ui.daemon_pid);
-  assert.equal(first.daemon.version, '3.6.3');
+  assert.equal(first.daemon.version, '3.7.0');
   assert.ok(Number.isFinite(Date.parse(first.daemon.started_at)));
   assert.ok(Number.isSafeInteger(first.now));
 
@@ -175,7 +192,8 @@ test('E2E-15 Web UI leases, live SSE updates without read-screen, and bounded ma
   assert.equal(pane.workspace_id, 'fixture-workspace');
   assert.equal(pane.tab_id, 'fixture-tab');
   assert.ok(pane.state_change_seq > 1);
-  assert.ok(submitting.audit.some(a => Number.isSafeInteger(a.id) && a.task === task && a.event === 'submitted'));
+  assert.equal(submitting.audit, undefined);
+  assert.ok((await audit(ui.url, task)).some(a => Number.isSafeInteger(a.id) && a.task === task && a.event === 'submitted'));
   assert.equal((await taskFile(ui, task, 'kind=brief')).content, brief);
   assert.deepEqual(await taskFile(ui, task, 'kind=out'), {
     task, kind: 'out', turn: 1, path: sent.out, exists: false, content: '',
@@ -293,7 +311,8 @@ test('E2E-16 Web UI security, controlled actions and matrix v2 fallback', { time
   const guarded = await snapshot(ui.url);
   assert.equal(guarded.seq, beginning.seq);
   assert.deepEqual(guarded.managed_panes, []);
-  assert.deepEqual(guarded.audit, []);
+  assert.equal(guarded.audit, undefined);
+  assert.deepEqual(await audit(ui.url), []);
   assert.equal(fx.herdr.prompts.length + fx.herdr.keys.length + fx.herdr.reads.length, 0);
 
   const adopted = await post(adopt, { ...auth, Host: 'localhost', Origin: 'http://localhost:' + ui.port, 'Sec-Fetch-Site': 'none' });
@@ -316,7 +335,7 @@ test('E2E-16 Web UI security, controlled actions and matrix v2 fallback', { time
   assert.equal(fx.herdr.keys.length, 0);
   fx.herdr.setAgent(worker, { agent_status: 'blocked', screen: step.expect_visible });
   await eventually(async () => (await snapshot(ui.url)).tasks.find(row => row.task === task)?.block);
-  const mismatched = await action('respond', task, { ...step, expect_visible: 'Different question' });
+  const mismatched = await action('respond', task, { ...step, expect_visible: 'Different question' }, 409);
   assert.equal(mismatched.error.code, 'expectation_mismatch');
   assert.equal(mismatched.exit_code, 2);
   assert.equal(fx.herdr.keys.length, 0);
@@ -336,7 +355,7 @@ test('E2E-16 Web UI security, controlled actions and matrix v2 fallback', { time
   assert.equal(flushed.data.consumed, 1);
   assert.match(flushed.data.summary, /status=succeeded/);
   assert.ok(!flushed.data.summary.includes(draft));
-  assert.equal((await snapshot(ui.url)).queue.find(e => e.event_id === deferred.event_id).state, 'delivered');
+  assert.equal((await queueHistory(ui.url)).find(e => e.event_id === deferred.event_id).state, 'delivered');
   assert.equal(fx.herdr.prompts.filter(p => p.pane === fx.caller).length, 0);
   const finished = await action('finish', task, { ok: true, attempt: sent.attempt });
   assert.equal(finished.data.finished, true);
@@ -448,7 +467,7 @@ test('E2E-17 Web UI operator authority, terminal overrides, and per-event delive
   }
   const state = () => snapshot(ui.url);
   const tasks = async id => (await state()).tasks.find(row => row.task === id);
-  const event = async id => (await state()).queue.find(row => row.event_id === id);
+  const event = async id => (await queueHistory(ui.url)).find(row => row.event_id === id);
   const promptsTo = pane => fx.herdr.prompts.filter(p => p.pane === pane);
   const resultFor = id => eventually(async () => (await state()).queue.find(e => e.task === id && e.type === 'result'));
   const reply = row => command(fx, ['reply', row.task, '--attempt', row.attempt, '--ok', '--body', 'Operator fixture result.'],
@@ -491,15 +510,18 @@ test('E2E-17 Web UI operator authority, terminal overrides, and per-event delive
   });
   assert.equal(unblocked.perm, 'yolo');
   assert.equal(fx.herdr.starts.length, startCount);
-  assert.ok((await state()).audit.some(a => a.task === task && a.event === 'auto_approved' && a.detail === String(permissionBlock.seq)));
+  assert.ok((await audit(ui.url)).some(a => a.task === task && a.event === 'auto_approved' && a.detail === String(permissionBlock.seq)));
   const registered = (await state()).managed_panes.find(p => p.pane_id === worker);
   assert.equal(registered.perm, 'yolo');
   assert.equal(registered.native_perm, 'ask');
-  assert.ok((await state()).audit.some(a => a.task === task && a.event === 'perm_updated'));
+  assert.ok((await audit(ui.url)).some(a => a.task === task && a.event === 'perm_updated'));
 
   const handed = await action('handoff', worker, { to: fx.caller });
   assert.equal(handed.controller.pane, fx.caller);
-  assert.equal((await tasks(task)).return_route.pane, fx.caller);
+  const handedTask = await tasks(task);
+  assert.equal(handedTask.controller.pane, fx.caller);
+  assert.equal(handedTask.return_route, undefined);
+  assert.equal((await command(fx, ['inspect', task])).return_route.pane, fx.caller);
   fx.herdr.setAgent(worker, { agent_status: 'blocked', screen: 'User question: select an option' });
   const alert = await eventually(async () => (await state()).queue.find(e =>
     e.task === task && e.type === 'blocked' && e.state === 'paused_by_operator'));
@@ -607,13 +629,17 @@ test('E2E-17 Web UI operator authority, terminal overrides, and per-event delive
   assert.equal(cancelled.state, 'failed');
   assert.equal(cancelled.reason, 'operator_cancelled_retry');
   assert.equal(cancelled.nextAt, undefined);
-  assert.equal((await state()).scheduled_retries.find(p => p.task === scheduled.task).state, 'cancelled');
+  assert.ok(!(await state()).scheduled_retries.some(p => p.task === scheduled.task));
+  const cancelledPlan = (await command(fx, ['health', '--all'])).scheduled_retries.find(p => p.task === scheduled.task);
+  assert.equal(cancelledPlan.state, 'cancelled');
   fx.herdr.setAgent(retryWorker, { agent_status: 'idle', failure: undefined });
   const early = await planRetry('operator-retry-now');
   const immediate = await action('retry', early.task);
   assert.equal(immediate.state, 'submitted');
   assert.notEqual(immediate.attempt, early.attempt);
-  assert.equal((await state()).scheduled_retries.find(p => p.task === early.task).state, 'triggered');
+  assert.ok(!(await state()).scheduled_retries.some(p => p.task === early.task));
+  const triggeredPlan = (await command(fx, ['health', '--all'])).scheduled_retries.find(p => p.task === early.task);
+  assert.equal(triggeredPlan.state, 'triggered');
 
   const release = join(fx.root, 'allow-headless-result');
   const headless = '#!/usr/bin/env node\n' + [
@@ -922,7 +948,7 @@ test('E2E-19 human CLI, TTY-only controls, redacted mailbox and live top', { tim
   assert.equal((await runPty(['approve', '--json'])).pane, worker);
   assert.deepEqual(fx.herdr.keys.at(-1).keys, ['enter']);
   assert.equal((await task(id)).state, 'submitted');
-  assert.equal((await state()).queue.find(e => e.event_id === alert.event_id).state, 'superseded_by_human_unblock');
+  assert.equal((await queueHistory(url)).find(e => e.event_id === alert.event_id).state, 'superseded_by_human_unblock');
 
   fx.herdr.setAgent(worker, { agent_status: 'blocked', screen: 'Would you like to run this command?\n❯ 1. Yes, proceed' });
   await eventually(async () => (await task(id))?.block?.kind === 'permission');
@@ -935,7 +961,7 @@ test('E2E-19 human CLI, TTY-only controls, redacted mailbox and live top', { tim
   const result = await eventually(() => queued(id, 'result'));
   assert.equal(result.state, 'paused_by_operator');
   assert.deepEqual(await runPty(['queue', 'push', '--event', result.event_id, '--json']), { delivered: 1 });
-  assert.equal((await queued(id, 'result')).state, 'delivered');
+  assert.equal((await queueHistory(url)).find(e => e.event_id === result.event_id).state, 'delivered');
   assert.ok((await state()).paused_recipients.includes(fx.caller));
 
   fx.herdr.setAgent(worker, { agent_status: 'idle' });
@@ -944,7 +970,7 @@ test('E2E-19 human CLI, TTY-only controls, redacted mailbox and live top', { tim
   assert.equal((await queued(remaining.task, 'result')).state, 'paused_by_operator');
   fx.herdr.setAgent(fx.caller, { agent_status: 'idle' });
   assert.equal((await runPty(['queue', 'resume', fx.caller, '--json'])).resumed, 1);
-  await eventually(async () => (await queued(remaining.task, 'result'))?.state === 'delivered');
+  await eventually(async () => (await queueHistory(url)).some(e => e.task === remaining.task && e.type === 'result' && e.state === 'delivered'));
 
   const screenReads = fx.herdr.reads.length;
   const dashboard = cliPty(t, fx, ['top']);
@@ -992,7 +1018,7 @@ test('E2E-20 project precedence, two controllers, offline reconciliation and mat
   assert.equal(appA.project_id, 'app');
   assert.equal(appB.project_id, 'app');
   assert.equal(explicit.project_id, 'another');
-  const overview = await command(fx, ['health']);
+  const overview = await command(fx, ['health', '--all-projects']);
   const project = id => overview.projects.find(row => row.project_id === id);
   assert.equal(project(home.project_id).source, 'worktree');
   assert.equal(project(home.project_id).root, fx.workspace);
@@ -1339,7 +1365,9 @@ test('E2E-23 global role templates, lazy instantiation, readable Herdr labels an
   assert.ok(unmA.display_name.includes('proj-beta') && unmA.display_name.includes('Antigravity'));
   assert.ok(!unmA.display_name.includes('w2:p41'));
 
-  const bound = await command(fx, ['role', 'bind', 'reviewer', '--pane', betaPane], { cwd: projB });
+  const unapproved = await command(fx, ['role', 'bind', 'reviewer', '--pane', betaPane], { cwd: projB }, [1]);
+  assert.equal(unapproved.error.code, 'compliance_blocked');
+  const bound = await command(fx, ['role', 'bind', 'reviewer', '--pane', betaPane, '--attended'], { cwd: projB });
   assert.equal(bound.role, 'reviewer');
   assert.equal(bound.default_perm, 'readonly');
   assert.equal(bound.pane_id, betaPane);
@@ -1418,25 +1446,27 @@ test('E2E-24 historical controllers, readable adoption and operator pane release
   const sent = await command(fx, ['send', worker, '--task', 'retired-thread', '--brief', 'Complete before exit'],
     { cwd: folder, pane: controller });
   fx.herdr.setAgent(controller, { agent_status: 'exited' });
-  assert.deepEqual((await command(fx, ['health'])).projects.find(p => p.project_id === sent.project_id).controllers, [controller],
+  assert.deepEqual((await command(fx, ['health', '--all-projects'])).projects.find(p => p.project_id === sent.project_id).controllers, [controller],
     'An offline controller with active work must remain visible');
   await command(fx, ['reply', sent.task, '--attempt', sent.attempt, '--ok', '--body', 'Finished'], { pane: worker }, [0]);
   fx.herdr.removeAgent(worker);
-  const waiting = await command(fx, ['health']);
+  const waiting = await command(fx, ['health', '--all-projects']);
   const receipts = waiting.queue.filter(e => e.task === sent.task);
   assert.ok(receipts.length > 0);
   assert.deepEqual(waiting.projects.find(p => p.project_id === sent.project_id).controllers, [controller],
     'Undelivered receipts must retain their offline recipient');
   for (const receipt of receipts) await action('queue_consume', controller, { event_id: receipt.event_id });
-  const retired = await command(fx, ['health', '--all']);
-  assert.equal(retired.projects.some(p => p.project_id === sent.project_id), false,
-    'Terminal-only folder projects must leave the project overview');
-  assert.ok(retired.tasks.some(row => row.task === sent.task && row.state === 'succeeded'));
+  const unsettled = await snapshot(ui.url);
+  assert.ok(unsettled.tasks.some(row => row.task === sent.task && row.state === 'succeeded' && !row.finished));
+  assert.ok(!unsettled.projects.some(p => p.controllers.includes(controller)));
+  await action('finish', sent.task, { ok: true });
+  const retired = await command(fx, ['health', '--all', '--all-projects']);
+  assert.ok(retired.tasks.some(row => row.task === sent.task && row.state === 'succeeded' && row.finished));
   const snap = await snapshot(ui.url);
   assert.equal(snap.projects.some(p => p.project_id === sent.project_id), false);
   assert.equal(snap.projects.some(p => p.controllers.includes(controller)), false);
   assert.ok(snap.tasks.some(row => row.task === sent.task));
-  assert.ok((await command(fx, ['list', '--all'])).tasks.some(row => row.task === sent.task));
+  assert.ok((await command(fx, ['list', '--all', '--all-projects'])).tasks.some(row => row.task === sent.task));
   const scoped = await command(fx, ['health', '--project', sent.project_id]);
   assert.deepEqual(scoped.projects.map(p => p.project_id), [sent.project_id]);
   assert.deepEqual(scoped.projects[0].controllers, []);
@@ -1468,7 +1498,7 @@ test('E2E-24 historical controllers, readable adoption and operator pane release
   const unnamed = 'w1:p74';
   fx.herdr.addAgent(unnamed, { agent: 'agy' });
   const adopted = await action('adopt', unnamed);
-  assert.match(adopted.alias, /^agy-[0-9a-f]{6}$/);
+  assert.equal(adopted.alias, unnamed);
   const paneView = async id => (await snapshot(ui.url)).managed_panes.find(p => p.pane_id === id);
   assert.equal((await paneView(unnamed)).display_name, 'workspace · Antigravity');
   await action('adopt', unnamed);
@@ -1517,7 +1547,8 @@ test('E2E-24 historical controllers, readable adoption and operator pane release
   const afterRelease = await stream.next(s => s.seq > beforeRelease.seq &&
     !s.managed_panes.some(p => p.pane_id === unnamed) && s.unmanaged_live_agents.some(p => p.pane_id === unnamed),
     'Released pane did not return to the unmanaged live list');
-  assert.ok(afterRelease.audit.some(e => e.event === 'pane_released' && e.detail === unnamed));
+  assert.equal(afterRelease.audit, undefined);
+  assert.ok((await audit(ui.url)).some(e => e.event === 'pane_released' && e.detail === unnamed));
   assert.ok(fx.herdr.agents.has(unnamed));
   assert.equal(fx.herdr.requests.some(r => r.method === 'pane.close' && r.pane === unnamed), false);
   assert.equal((await action('release_pane', unnamed, {}, 409)).code, 'not_managed');
@@ -1682,10 +1713,10 @@ test('E2E-27 structured controllers, honest permission modes and opt-in taskless
   for (const choice of ['No', 'Deny', 'Cancel', 'Always', 'Allow always', 'Yes, and allow all', 'Yes, allow always', 'Allow in this session', 'Yes, allow for this session'])
     await blocked('Permission required\n❯ 1. ' + choice + '\nEnter to submit', 'Unsafe highlighted choice: ' + choice);
   const approved = async screen => {
-    const before = keyCount(fx.caller), previousAudit = (await state()).audit[0]?.id ?? 0;
+    const before = keyCount(fx.caller), previousAudit = (await audit(ui.url))[0]?.id ?? 0;
     const seq = fx.herdr.agents.get(fx.caller).state_change_seq + 1;
     fx.herdr.setAgent(fx.caller, { agent_status: 'blocked', screen, state_change_seq: seq });
-    await eventually(async () => (await state()).audit.some(a => a.id > previousAudit && a.event === 'pane_auto_approved' && a.detail === fx.caller + ' seq=' + seq));
+    await eventually(async () => (await audit(ui.url)).some(a => a.id > previousAudit && a.event === 'pane_auto_approved' && a.detail === fx.caller + ' seq=' + seq));
     assert.equal(keyCount(fx.caller), before + 1);
     assert.deepEqual(fx.herdr.keys.at(-1).keys, ['enter']);
   };
@@ -1710,7 +1741,7 @@ test('E2E-27 structured controllers, honest permission modes and opt-in taskless
   }
   await blocked(permission, 'The fourth identical permission block must stay under human control');
   assert.equal(keyCount(fx.caller), loopStart + 3);
-  assert.ok((await state()).audit.some(a => a.event === 'pane_auto_approve_skipped' && a.detail === fx.caller + ' approval_loop'));
+  assert.ok((await audit(ui.url)).some(a => a.event === 'pane_auto_approve_skipped' && a.detail === fx.caller + ' approval_loop'));
   await action('set_perm', fx.caller, { perm: 'ask' });
 
   // Operator restart installs the requested native sandbox in the same terminal for each Harness.
@@ -1727,7 +1758,7 @@ test('E2E-27 structured controllers, honest permission modes and opt-in taskless
   assert.equal((await pane(fx.caller)).perm_mode, 'native');
   assert.ok(fx.herdr.starts.at(-1).extra.includes('--mode'));
   assert.ok(fx.herdr.starts.at(-1).extra.includes('plan'));
-  assert.ok((await state()).audit.some(a => a.event === 'pane_auto_approved'));
+  assert.ok((await audit(ui.url)).some(a => a.event === 'pane_auto_approved'));
   fx.herdr.setAgent(readonly.pane_id, { agent_status: 'idle' });
   await action('adopt', readonly.pane_id);
   assert.equal((await pane(readonly.pane_id)).native_perm, 'readonly', 'Re-adoption must preserve known native permission facts');
@@ -1784,9 +1815,9 @@ test('E2E-28 native workspace shell guards ignore status chrome and exclude cont
     assert.equal(restarted.auto_guard, true);
     const approved = async (text, key = 'enter') => {
       const before = keys(fx.caller), seq = fx.herdr.agents.get(fx.caller).state_change_seq + 1;
-      const previousAudit = (await state()).audit[0]?.id ?? 0;
+      const previousAudit = (await audit(ui.url))[0]?.id ?? 0;
       fx.herdr.setAgent(fx.caller, { agent_status: 'blocked', screen: text, state_change_seq: seq });
-      await eventually(async () => (await state()).audit.some(a => a.id > previousAudit && a.event === 'pane_auto_approved' && a.detail === fx.caller + ' seq=' + seq),
+      await eventually(async () => (await audit(ui.url)).some(a => a.id > previousAudit && a.event === 'pane_auto_approved' && a.detail === fx.caller + ' seq=' + seq),
         { message: 'Native workspace guard failed to approve: ' + text });
       assert.equal(keys(fx.caller), before + 1);
       assert.deepEqual(fx.herdr.keys.at(-1).keys, [key]);
@@ -1799,9 +1830,9 @@ test('E2E-28 native workspace shell guards ignore status chrome and exclude cont
     await approved(footerVariant.replace('──────────────────────────────────────\n', ''));
     const denied = async (text, event, detail) => {
       const before = keys(fx.caller), seq = fx.herdr.agents.get(fx.caller).state_change_seq + 1;
-      const previousAudit = (await state()).audit[0]?.id ?? 0;
+      const previousAudit = (await audit(ui.url))[0]?.id ?? 0;
       fx.herdr.setAgent(fx.caller, { agent_status: 'blocked', screen: text, state_change_seq: seq });
-      await eventually(async () => (await state()).audit.some(a => a.id > previousAudit && a.event === event && a.detail === fx.caller + ' ' + detail),
+      await eventually(async () => (await audit(ui.url)).some(a => a.id > previousAudit && a.event === event && a.detail === fx.caller + ' ' + detail),
         { message: 'Missing pane guard audit: ' + detail });
       assert.equal(keys(fx.caller), before);
     };
@@ -1841,7 +1872,7 @@ test('E2E-28 native workspace shell guards ignore status chrome and exclude cont
     fx.herdr.setAgent(fx.caller, { agent_status: 'idle', unblockOnKey: false });
     for (let n = 0; n < 3; n++) await approved('Unrecognized vendor gate loop');
     await denied('Unrecognized vendor gate loop', 'pane_auto_approve_skipped', 'approval_loop');
-    assert.ok((await state()).audit.some(a => a.event === 'pane_auto_approved'));
+    assert.ok((await audit(ui.url)).some(a => a.event === 'pane_auto_approved'));
     fx.herdr.setAgent(fx.caller, { agent_status: 'idle', unblockOnKey: true });
     const ask = await action('switch', fx.caller, { perm: 'ask', restart: true, allow_last: true });
     assert.equal(ask.auto_guard, false);
@@ -1853,7 +1884,7 @@ test('E2E-28 native workspace shell guards ignore status chrome and exclude cont
       assert.equal(task.reused, false);
       fx.herdr.setAgent(worker.pane_id, { agent_status: 'blocked', screen: realistic('npm test') });
       await eventually(() => keys(worker.pane_id) === 1, { message: kind + ' native workspace task did not auto-approve' });
-      await eventually(async () => (await state()).audit.some(a => a.task === task.task && a.event === 'auto_approved'));
+      await eventually(async () => (await audit(ui.url)).some(a => a.task === task.task && a.event === 'auto_approved'));
       const approveTask = async (text, key = 'enter') => {
         const before = keys(worker.pane_id);
         fx.herdr.setAgent(worker.pane_id, { agent_status: 'blocked', screen: text,

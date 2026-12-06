@@ -4,7 +4,7 @@
 
 [简体中文](./README.md) · English
 
-[![Version](https://img.shields.io/badge/version-3.6.3-111317.svg)](#installation)
+[![Version](https://img.shields.io/badge/version-3.7.0-111317.svg)](#installation)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.13.0-339933.svg)](#dependencies--herdr-coupling)
 [![Herdr](https://img.shields.io/badge/herdr-%3E%3D0.9.5-4b5563.svg)](#dependencies--herdr-coupling)
 [![License: MIT](https://img.shields.io/badge/license-MIT-4b5563.svg)](./LICENSE)
@@ -13,7 +13,7 @@
 
 ---
 
-`cross-harness-flow` is a reusable **Agent Skill + runtime (`chflow` v3.6.3)** fundamentally **designed around [Herdr](https://github.com/herdrdev/herdr)** for local multi-agent orchestration. Built on Herdr's multi-pane terminal control plane, it unifies **Pi, Codex, Claude Code, and Antigravity** across a 4-layer architecture (Intent Orchestration → Global/Project Roles → Hot-Swappable Sessions → Mailbox & Control Plane), enabling controller agents to derive roles and persistent sessions autonomously, hot-swap underlying Harnesses/models at any time, and keep five-tier permission governance, multi-turn history, pane navigation, and full visibility effortless in a pure monochrome Web/CLI console.
+`cross-harness-flow` is a reusable **Agent Skill + runtime (`chflow` v3.7.0)** fundamentally **designed around [Herdr](https://github.com/herdrdev/herdr)** for local multi-agent orchestration. Built on Herdr's multi-pane terminal control plane, it unifies **Pi, Codex, Claude Code, and Antigravity** across a 4-layer architecture (Intent Orchestration → Global/Project Roles → Hot-Swappable Sessions → Mailbox & Control Plane), enabling controller agents to derive roles and persistent sessions autonomously, hot-swap underlying Harnesses/models at any time, and keep five-tier permission governance, multi-turn history, pane navigation, and full visibility effortless in a pure monochrome Web/CLI console.
 
 ## Quick Start
 
@@ -52,7 +52,7 @@ chflow finish <task-id> --ok --note "Review and regression checks passed" && chf
 
 ### Daemon-Embedded Pure Monochrome Role Topology Console (WebUI)
 
-The embedded Web console starts automatically with the per-user Daemon (default `http://127.0.0.1:4317`, with automatic free-port fallback). Upgraded in v3.6 with a **pure black-and-white minimalist visual system (adaptive light/dark themes with muted semantic status accents)** and official split-pane SVG brand mark, it provides a **full-width zero-crossing DAG dispatch canvas & card-grid switcher**, **rich multi-controller cards & 3-tab controller drawer (`Overview` / `Workers` / `Activity`)**, **5-tier permission matrix with selectable Workspace Native Base**, **historical multi-turn task mailbox switching & Turn `N+1` continuation**, one-click Herdr pane focus, and an explicit topbar **"Stop Service"** button.
+The embedded Web console starts automatically with the per-user Daemon (default `http://127.0.0.1:4317`, with automatic free-port fallback). Upgraded in v3.7 with **Material Design 3 monochrome tonal surface ladders and WCAG AA contrast compliance** (adaptive light/dark themes with muted semantic status accents), it provides a **dynamic multi-hop DAG canvas with grouped 1:N role-pool slot containers**, **dual-track readable coordinates (`<workspace>:<Tab>:<pane>` + copyable native Herdr ID)**, **5-tier permission matrix with selectable Workspace Native Base**, **lazy-loaded tasks/queue/audit history & Turn `N+1` continuation**, one-click Herdr pane focus, and an explicit topbar **"Stop Service"** button.
 
 ![chflow WebUI — Pure monochrome multi-project role topology & live operator console](./assets/webui-preview-en.png)
 
@@ -66,6 +66,9 @@ Run `chflow` in an interactive terminal to inspect projects, role bindings, acti
 
 ## Key Features
 
+- **AGY & Codex Runtime Protections & Quota Governance (v3.7.0)**: Keeps AGY background sub-tasks (`bg:N`) alive across Daemon restarts, applies a settlement grace window with verified single late-reply correction (`late_corrected`), enforces zero auto-retry/fallback for AGY, distinguishes active Codex TUI work and non-blocking waiting notices from real permission prompts, returns `trust_required` (exit 2) for directory trust dialogs, attaches `--reply-only` MCP (`flow_reply` only) to `codex --perm readonly`, surfaces `blocked(quota)` with reset countdowns without ever sending approval keys or leaking raw screen lines, and isolates headless Pi tool preambles on failure/timeout.
+- **1:N Role Pools, Nested Delegation & SQLite Maintenance (v3.7.0)**: Persists `attended`, `max_retries`, `max_sessions`, and `pool_strategy` (`idle-first` | `least-context` | `round-robin`) in project/global role YAML with `role start`, `role bind --add|--replace`, and `send --slot|--pane`; propagates `parent_task` and dynamic `ancestor_controllers` (`finish/cancel --cascade-cancel` and `handoff` ancestry sync); delivers lean current-project snapshots (omitting `audit` by default via `chflow audit`), opt-in `--context` usage sampling, zero-turn/`--fresh` restarts, draft-safe `compact`/`reset` sharing per-pane delivery locks, automatic SQLite WAL checkpoints/retention, and `chflow prune --all --dry-run --vacuum`.
+- **Dual-Track Pane Coordinates, 3-Class Topology & M3 Multi-Slot DAG (v3.7.0)**: Preserves native Herdr `pane_id` for all commands, IPC, and primary keys while adding human-readable `<workspace>:<Tab>:<pane>` locators (`pane_locator`) and dual-format audit/log references (`pane_ref`); eliminates synthetic `kind-<6hex>` names via `herdr agent rename`; separates real controllers, matched unbound-role panes (with one-click rebind CTA), and observed-session trays; rebuilds the WebUI with Material Design 3 surfaces, WCAG AA contrast, dynamic multi-hop DAGs (`L0 → L1 → L2+`), grouped 1:N role-pool slot containers with per-slot edges, and lazy-loaded `/api/tasks`, `/api/queue`, and `/api/audit`.
 - **Five Permission Tiers & Selectable Workspace Native Base (`--workspace-mode`)**: Clearly distinguishes `readonly`, `ask`, **`auto` (Harness Native Auto — governed solely by the Harness with zero `chflow` keypresses)**, **`auto-workspace` (Workspace Auto + `chflow` permission guard with selectable native base per Harness)**, and `yolo` (filterless runtime passthrough skipping only user questions and 3-repeat loops). Command and path security stay owned natively by each Harness (no duplicate `chflow`-side command blacklist), and `activePromptText()` restricts prompt classification strictly to the active dialog.
 - **Strict Session Boundaries, Manual Folder Controllers & Persistent `.chflow/project.yaml` (v3.6.3)**: Enforces `(pane_id, terminal_id, kind, agent_session, launch_cwd)` identity checks end-to-end so exited controllers disappear immediately and reused terminals never inherit stale `project_overrides` or `auto_guard`. Manual terminal sessions auto-project as zero-intrusion observed folder controllers (retiring the legacy external pane box), support one-click supervised adoption (keep as controller, convert to worker, or bind to role), explicit project switching, and persistent `.chflow/project.yaml` via WebUI or `chflow project init` (with auto role sync and `.git/info/exclude`). Also adds `agy` file-edit prompt (`Accept this file edit?`) recognition and Herdr 0.9.5 empty-stdout action compatibility.
 - **Responsive Narrow-Screen & Mobile WebUI (v3.6.3)**: Four-tier responsive breakpoints (`1180px` / `860px` / `640px` / `390px`) with safe-area support, automatic card view on narrow viewports, 2-row grid topbar, mobile bottom-sheet drawers (2-column permission grid & scroll locking), single-column mobile modals, centered DAG auto-fit, and native touch gestures (tap, drag, pan, and 2-finger pinch-zoom).
@@ -121,7 +124,7 @@ cross-harness-flow/
 │   ├── webui-preview-en.png               # Pure monochrome WebUI preview (English)
 │   ├── cli-dashboard.png                  # CLI live status dashboard preview (Chinese)
 │   └── cli-dashboard-en.png               # CLI live status dashboard preview (English)
-├── packages/chflow/                       # chflow v3.6.3 runtime source & black-box E2E suite
+├── packages/chflow/                       # chflow v3.7.0 runtime source & black-box E2E suite
 │   ├── LICENSE
 │   ├── README.md
 │   ├── package.json
@@ -155,17 +158,17 @@ Ensure `$HOME/.local/bin` is on `PATH`. With **pnpm (including pnpm 12+)** and a
 ```sh
 cd packages/chflow
 npm ci && npm run build && npm pack
-pnpm add -g --offline ./chflow-3.6.3.tgz
+pnpm add -g --offline ./chflow-3.7.0.tgz
 ```
 
-For cross-machine offline distribution, copy `chflow-3.6.3.tgz` to the target host and run:
+For cross-machine offline distribution, copy `chflow-3.7.0.tgz` to the target host and run:
 
 ```sh
 # Linux / Unix
-npm install --offline -g --prefix "$HOME/.local" ./chflow-3.6.3.tgz
+npm install --offline -g --prefix "$HOME/.local" ./chflow-3.7.0.tgz
 
 # Windows (PowerShell, with a user-writable npm prefix on PATH)
-npm install --offline -g .\chflow-3.6.3.tgz
+npm install --offline -g .\chflow-3.7.0.tgz
 ```
 
 ### 2. Install the Skill

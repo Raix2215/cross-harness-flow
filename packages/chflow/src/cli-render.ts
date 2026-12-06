@@ -1,7 +1,10 @@
 import type { Reply } from './types.js';
 import { paint, statusChip, permChip, shortPath, formatTable } from './cli-format.js';
-import { renderStatusSnapshot, type UiSnapshotData } from './cli-status.js';
+import { renderStatusSnapshot, contextLabel, poolLabel, queueWaiting, quotaLabel, type UiSnapshotData } from './cli-status.js';
+import { formatPaneRef } from './workspaces.js';
 export { renderStatusSnapshot, type UiSnapshotData } from './cli-status.js';
+const displayPane=(row:{pane_id?:unknown;pane_locator?:unknown})=>typeof row.pane_id==='string'?
+  formatPaneRef(row.pane_id,typeof row.pane_locator==='string'?row.pane_locator:undefined):undefined;
 export { runTopDashboard, type TopDashboardDeps } from './cli-dashboard.js';
 
 export interface RenderOptions {
@@ -35,12 +38,17 @@ export function renderHelp(
       '',
       `${c.bold('项目角色与维护')}`,
       `  ${c.cyan('chflow project init')}        初始化/持久化 .chflow/project.yaml（固化项目 ID、名称与角色）`,
-      `  ${c.cyan('chflow role')} <action>       管理项目角色槽位与热换绑（list|set|bind|unbind|remove）`,
-      `  ${c.cyan('chflow prune')} [${c.dim('--tasks')}]    清理离线残留与已结单归档任务`,
+      `  ${c.cyan('chflow role')} <action>       管理项目角色槽位与热换绑（list|set|bind|start|unbind|remove）`,
+      `  ${c.cyan('chflow role start')} <role>  启动角色会话（--add 增加槽位）`,
+      `  ${c.cyan('chflow compact')} <target>   压缩空闲会话的上下文`,
+      `  ${c.cyan('chflow reset')} <target>     清除上下文并重启空闲会话`,
+      `  ${c.cyan('chflow prune')} [--all]       清理任务、投递、重试、项目和审计，可用 --dry-run 预览`,
+      `  ${c.cyan('chflow switch')} <target> --fresh  保留工位并启动新会话`,
       '',
       `${c.bold('人类快捷接管（仅交互终端，不暴露给 MCP）')}`,
       `  ${c.cyan('chflow approve')} [task]      一键放行阻塞工位（单阻塞可省 ID，免填 expect-visible）`,
       `  ${c.cyan('chflow perm')} <target> <tier> 切换权限（readonly|ask|auto|auto-workspace|yolo）[--restart|--auto-restart|--force]`,
+      `  ${c.cyan('chflow audit')} [--task ID]   查看审计记录`,
       `  ${c.cyan('chflow queue')} <action>      操控投递队列（pause|resume|push|drop|consume|reroute）`,
       `  ${c.cyan('chflow view')} <task> [kind]  查看信箱文件（brief|reply|out|diag，支持 --turn N）`,
       '',
@@ -55,20 +63,22 @@ export function renderHelp(
     ].join('\n');
   }
 
-  const noTarget = ['ui', 'open', 'top', 'status', 'daemon', 'mcp', 'prune', 'stop', 'quit'].includes(method);
+  const noTarget = ['ui', 'open', 'top', 'status', 'daemon', 'mcp', 'prune', 'audit', 'stop', 'quit'].includes(method);
   const targetHint = method === 'perm'
     ? ' <target> <readonly|ask|auto|auto-workspace|yolo>'
     : method === 'queue'
       ? ' <pause|resume|push|drop|consume|reroute> [pane]'
       : method === 'role'
-        ? ' <list|set|bind|unbind|remove> [role]'
+        ? ' <list|set|bind|start|unbind|remove> [role]'
         : method === 'project'
           ? ' init [project-id]'
           : method === 'view'
           ? ' <task> [brief|reply|out|diag]'
           : method === 'approve'
             ? ' [task]'
-            : noTarget
+            : ['compact','reset'].includes(method)
+              ? ' <role|pane>'
+              : noTarget
               ? ''
               : ' [target]';
   const flags = opts.split(' ').filter(Boolean).map(k => '--' + k.replaceAll('_', '-')).join(' ');
@@ -79,9 +89,13 @@ export function renderHelp(
   if (['send', 'run', 'retry'].includes(method)) {
     lines.push('Business recovery defaults to four retries (5s, 15s, 45s, 120s). Use --max-retries and --retry-backoff to customize; schedule quota recovery with --retry-at/--retry-after (retry: --at/--after). Set --fallback at dispatch or --switch on retry. For role targets, pass --spawn to launch an unbound role. agy permits attended interactive work only, with no automatic retries.');
   } else if (method === 'role') {
-    lines.push('Manage global role templates (--global) and project role slots with session hot-swapping. Examples: chflow role list --global | chflow role set implementer --global --kind codex --perm auto-workspace --worktree | chflow role bind implementer --spawn');
+    lines.push('Start an unbound role with chflow role start <role>. Use --add to fill a pool slot, role bind --replace <slot> to replace one, or role unbind --pane <pane> to detach one.');
   } else if (method === 'prune') {
-    lines.push('Remove stale offline pane records. Pass --tasks to also archive-clean terminal tasks with no pending deliveries.');
+    lines.push('Remove offline pane records and selected history. Use --tasks, --deliveries, --retries, --projects, --audit or --all. Preview counts with --dry-run. Use --vacuum to compact SQLite.');
+  } else if (method==='switch') {
+    lines.push('--fresh starts a new session on the same pane and clears its context.');
+  } else if (method==='compact'||method==='reset') {
+    lines.push('Targets an idle interactive role or pane with no active task or input draft.');
   } else if (method === 'ui') {
     lines.push('Default prints the Daemon built-in WebUI URL (--open launches browser). Pass --port/--host/--session/--machine/--standalone to start a dedicated gateway; non-loopback hosts require --allow-remote (access token + HttpOnly cookie enabled automatically).');
   } else if (method === 'stop' || method === 'quit') {
@@ -101,6 +115,12 @@ export function renderHelp(
 }
 
 function errorHint(code: string): string | undefined {
+  if (code === 'role_already_bound') return '提示：用 role bind 换绑，或在有空余槽位时用 role start --add。';
+  if (code === 'task_owned_by_other') return '提示：请由任务主控或拥有权限的上游主控执行。';
+  if (code === 'maintenance_unsupported') return '提示：此 Harness 当前不支持该维护操作。';
+  if (code === 'missing_session_id') return '提示：可用 --fresh 新开会话，或用 --allow-last 恢复 Harness 的最近会话。';
+  if (code === 'trust_required') return '提示：请在目标窗格确认目录信任。已核实目录时可传 --trust-repository。';
+  if (code === 'quota_blocked') return '提示：额度耗尽，查看重置时间后重试，或手工切换渠道。';
   if (code === 'operator_required') return '提示：该快捷指令仅允许人类在交互终端运行，或在本地 Web 控制台（chflow open）执行。';
   if (code === 'pane_owned_by_other') return '提示：该窗格归属另一会话，可通过 chflow handoff 移交或在 WebUI 接管。';
   if (code === 'role_unbound') return '提示：该角色当前为待命槽位，请先运行 chflow role bind <role> ... 或派发时显式加 --spawn。';
@@ -118,13 +138,17 @@ export function renderReply(r: Reply, method: string, opts: RenderOptions): { st
   }
   const c = paint(opts.tty);
   if (r.error) {
-    const hint = opts.tty ? errorHint(r.error.code) : undefined;
+    const hint = errorHint(r.error.code);
     const msg = opts.tty
       ? `${c.red(c.bold(r.error.code))}: ${r.error.message}${hint ? '\n' + c.dim(hint) : ''}\n`
-      : `${r.error.code}: ${r.error.message}\n`;
+      : `${r.error.code}: ${r.error.message}${hint?'\n'+hint:''}\n`;
     return { stdout: '', stderr: msg, exitCode: r.exit_code };
   }
 
+  if (method==='audit'&&v&&Array.isArray(v.audit)){
+    const lines=v.audit.map(e=>[new Date(e.at).toISOString(),e.task||'—',opts.tty?c.cyan(e.event):e.event,e.pane_ref??e.detail].filter(Boolean).join('  '));
+    return {stdout:(lines.length?lines.join('\n'):opts.tty?c.dim('暂无审计记录'):'audit=0')+'\n',stderr:'',exitCode:r.exit_code};
+  }
   if (method === 'status' && v && 'tasks' in v) {
     return {
       stdout: renderStatusSnapshot(v as unknown as UiSnapshotData, { tty: opts.tty, uiUrl: opts.uiUrl }),
@@ -156,7 +180,7 @@ export function renderReply(r: Reply, method: string, opts: RenderOptions): { st
         String(rl.default_kind ?? '—'),
         permChip(String(rl.default_perm ?? 'ask'), c),
         rl.worktree ? c.green('worktree') : c.dim('—'),
-        c.dim(String(rl.description ?? '')),
+        c.dim([contextLabel(rl),rl.model,quotaLabel(rl)||rl.description].filter(Boolean).join(' · ')),
       ]);
       return { stdout: formatTable(rows, [8, 16, 12, 10, 10, 28]).join('\n') + '\n', stderr: '', exitCode: r.exit_code };
     }
@@ -165,7 +189,7 @@ export function renderReply(r: Reply, method: string, opts: RenderOptions): { st
       if (!roles.length) return { stdout: (opts.tty ? c.dim('(暂无项目角色；可用 chflow role set <name> 或从全局模板 chflow role bind <name> --spawn 启用)\n') : 'roles=0\n'), stderr: '', exitCode: r.exit_code };
       if (!opts.tty) {
         return {
-          stdout: roles.map(rl => [rl.project_id, rl.role, rl.binding_mode, rl.pane_id ?? rl.kind ?? rl.default_kind ?? '', rl.agent_status].filter(Boolean).join(' ')).join('\n') + '\n',
+          stdout: roles.map(rl => [rl.project_id, rl.role, rl.binding_mode, displayPane(rl) ?? rl.kind ?? rl.default_kind ?? '', rl.agent_status, rl.model, poolLabel(rl), contextLabel(rl), quotaLabel(rl)].filter(Boolean).join(' ')).join('\n') + '\n',
           stderr: '',
           exitCode: r.exit_code,
         };
@@ -174,28 +198,38 @@ export function renderReply(r: Reply, method: string, opts: RenderOptions): { st
         statusChip(String(rl.agent_status ?? rl.binding_mode ?? 'unbound'), c),
         c.bold(String(rl.role ?? '')),
         c.cyan(String(rl.project_id ?? '')),
-        rl.binding_mode === 'pane' ? `${String(rl.kind ?? '')}(${String(rl.pane_id ?? '')})` : String(rl.binding_mode ?? 'unbound'),
+        poolLabel(rl)||(rl.binding_mode==='pane'?rl.pane_locator?displayPane(rl)??'':String(rl.kind??'')+'('+String(rl.pane_id??'')+')':String(rl.binding_mode??'unbound')),
         permChip(String(rl.perm ?? rl.default_perm ?? 'ask'), c),
-        c.dim(String(rl.description ?? '')),
+        c.dim([contextLabel(rl),rl.model,quotaLabel(rl)||rl.description].filter(Boolean).join(' · ')),
       ]);
       return { stdout: formatTable(rows, [13, 16, 18, 18, 8, 24]).join('\n') + '\n', stderr: '', exitCode: r.exit_code };
     }
     const label = `${v.scope === 'global' ? 'global/' : v.project_id ? String(v.project_id) + '/' : ''}${String(v.role ?? 'role')}`;
     const state = String(v.removed ? 'removed' : (v.binding_mode ?? 'updated'));
-    const detail = v.pane_id ? ` -> ${String(v.kind ?? '')}(${String(v.pane_id)})` : '';
+    const detail = v.pane_id ? ` -> ${v.pane_locator?displayPane(v):String(v.kind??'')+'('+String(v.pane_id)+')'}` : '';
     return {
       stdout: opts.tty ? `${c.green('✓')} 角色 ${c.bold(label)} [${state}]${detail}\n` : `${label} ${state}${detail}\n`,
       stderr: '',
       exitCode: r.exit_code,
     };
   }
-  if (method === 'prune' && v) {
-    const p = Number(v.pruned_panes ?? 0), t = Number(v.pruned_tasks ?? 0);
-    return {
-      stdout: opts.tty ? `${c.green('✓')} 已清理离线工位 ${p} 个、已结单任务 ${t} 个\n` : `pruned_panes=${p} pruned_tasks=${t}\n`,
-      stderr: '',
-      exitCode: r.exit_code,
-    };
+  if (method==='prune'&&v){
+    const labels={panes:'离线工位',tasks:'任务',deliveries:'投递记录',retries:'重试记录',projects:'项目',audit:'审计记录'};
+    const counts=Object.entries(labels).map(([key,label])=>{
+      const value=Number(v['pruned_'+key]??0);
+      return opts.tty?label+' '+value:'pruned_'+key+'='+value;
+    });
+    const vacuum=opts.tty?(v.vacuumed?' · 已压缩数据库':''):' vacuumed='+Boolean(v.vacuumed);
+    const stdout=opts.tty?c.bold(v.dry_run?'清理预览':'清理完成')+'  '+counts.join(' · ')+vacuum:
+      counts.join(' ')+' dry_run='+Boolean(v.dry_run)+vacuum;
+    return {stdout:stdout+'\n',stderr:'',exitCode:r.exit_code};
+  }
+  if ((method==='compact'||method==='reset')&&v){
+    const pane=String(v.pane_id??v.pane??v.target??'');
+    const confirmed=v.confirmed!==false&&v.compacted!==false&&v.reset!==false;
+    const state=confirmed?(method==='compact'?'compacted':'reset'):'unconfirmed';
+    const label=method==='compact'?'上下文已压缩':'已启动新会话';
+    return {stdout:(opts.tty?(confirmed?c.green(label):c.yellow('维护结果尚未确认'))+' '+pane:state+' '+pane)+'\n',stderr:'',exitCode:r.exit_code};
   }
   if (method === 'view' && v && 'content' in v) {
     const body = v.exists ? String(v.content) : `(文件尚未生成: ${String(v.path ?? '')})`;
@@ -233,8 +267,11 @@ export function renderReply(r: Reply, method: string, opts: RenderOptions): { st
   if (method === 'inspect' && v?.diag_text) return { stdout: String(v.diag_text) + '\n', stderr: '', exitCode: r.exit_code };
   if (method === 'flush' && v) return { stdout: String(v.summary) + '\n', stderr: '', exitCode: r.exit_code };
   if (v && 'task' in v) {
+    const children=Array.isArray(v.active_children)?v.active_children:[];
+    const warning=['finish','reply'].includes(method)&&children.length
+      ? c.yellow('⚠ 仍有 '+children.length+' 个活跃子任务: '+children.map(child=>typeof child==='string'?child:String(child?.task??child)).join(', '))+'\n' : '';
     return {
-      stdout: [v.task, v.state ?? (v.already_running ? 'already_running' : v.already_unblocked ? 'already_unblocked' : 'ok'), v.attempt && 'attempt=' + v.attempt, v.reason && 'reason=' + v.reason, v.out && 'out=' + v.out].filter(Boolean).join(' ') + '\n',
+      stdout: [v.task, v.state ?? (v.already_running ? 'already_running' : v.already_unblocked ? 'already_unblocked' : 'ok'), v.attempt && 'attempt=' + v.attempt, v.reason && 'reason=' + v.reason, v.out && 'out=' + v.out].filter(Boolean).join(' ') + '\n' + warning,
       stderr: '',
       exitCode: r.exit_code,
     };
@@ -248,7 +285,7 @@ export function renderReply(r: Reply, method: string, opts: RenderOptions): { st
     for (const key of ['roles', 'tasks', 'managed_panes', 'unmanaged_live_agents', 'queue', 'scheduled_retries', 'audit']) {
       const rows = v[key];
       if (!Array.isArray(rows) || !rows.length) continue;
-      parts.push(key + ':\n' + rows.map((x: any) => '  ' + [x.role ?? x.task ?? x.pane_id ?? (x.at ? new Date(x.at).toISOString() : ''), x.alias ?? x.kind ?? '', x.state ?? x.agent_status ?? x.event ?? '', x.type ?? x.detail ?? '', x.is_controller === true ? 'ctrl' : '', x.controller?.pane && 'controller=' + x.controller.pane].filter(Boolean).join(' ')).join('\n'));
+      parts.push(key + ':\n' + rows.map((x: any) => '  ' + [x.role ?? x.task ?? displayPane(x) ?? (x.at ? new Date(x.at).toISOString() : ''), x.alias ?? x.kind ?? '', x.state ?? x.agent_status ?? x.event ?? '', x.type ?? x.pane_ref ?? x.detail ?? '', x.is_controller === true ? '[ctrl]' : '', x.model, poolLabel(x), contextLabel(x), quotaLabel(x), x.parent_task&&'↳ '+x.parent_task, queueWaiting(x), x.controller?.pane && 'controller=' + x.controller.pane].filter(Boolean).join(' ')).join('\n'));
     }
     return { stdout: parts.join('\n') + '\n', stderr: '', exitCode: r.exit_code };
   }

@@ -1,4 +1,4 @@
-# chflow v3.6 操作手册
+# chflow v3.7 操作手册
 
 ## 四层工作流与全局角色模板
 
@@ -21,19 +21,19 @@ npm run build
 npm install -g --prefix "$HOME/.local" .
 ```
 
-将 `$HOME/.local/bin` 加入 `PATH`。使用 pnpm 且已配置用户级全局目录时，也可在构建后先运行 `npm pack`，再执行 `pnpm add -g --offline ./chflow-3.6.3.tgz`，并确认 pnpm 全局 bin 目录在 `PATH` 内。先征得用户同意再安装，整个过程使用用户权限。
+将 `$HOME/.local/bin` 加入 `PATH`。使用 pnpm 且已配置用户级全局目录时，也可在构建后先运行 `npm pack`，再执行 `pnpm add -g --offline ./chflow-3.7.0.tgz`，并确认 pnpm 全局 bin 目录在 `PATH` 内。先征得用户同意再安装，整个过程使用用户权限。
 
-跨机离线分发：开发机先在 `packages/chflow/` 运行 `npm run build && npm pack`，将 `chflow-3.6.3.tgz` 复制到目标机。目标机已有 Node.js 时可直接安装，包无第三方运行时依赖：
+跨机离线分发：开发机先在 `packages/chflow/` 运行 `npm run build && npm pack`，将 `chflow-3.7.0.tgz` 复制到目标机。目标机已有 Node.js 时可直接安装，包无第三方运行时依赖：
 
 ```sh
 # Linux：任选一种用户级安装方式
-npm install --offline -g --prefix "$HOME/.local" ./chflow-3.6.3.tgz
-pnpm add -g --offline ./chflow-3.6.3.tgz
+npm install --offline -g --prefix "$HOME/.local" ./chflow-3.7.0.tgz
+pnpm add -g --offline ./chflow-3.7.0.tgz
 ```
 
 ```powershell
 # Windows：使用可写的用户 npm prefix，并让其位于 PATH
-npm install --offline -g .\chflow-3.6.3.tgz
+npm install --offline -g .\chflow-3.7.0.tgz
 ```
 
 安装完成后，在实际运行 CLI 或启动 MCP 的环境检查 `command -v chflow`（PowerShell：`Get-Command chflow`），再执行 `chflow health`。从 v2 切换时，将项目 MCP 入口改为 `chflow mcp`，在 v3 新建任务；历史 v2 工位和状态单独处理。
@@ -81,31 +81,33 @@ Herdr 路由只覆盖终端控制面。若缺共享挂载或回程，向用户�
 | 命令 | 用法 |
 | --- | --- |
 | `daemon start\|stop\|status\|logs` / `stop [--force]` / `quit` | 管理或显式停止当前用户 Daemon；存在活跃任务时 `stop`/`quit` 默认拦截，须加 `--force`。查询 `status` 或 `stop` 不会触发懒启动。 |
-| `role list\|set\|bind\|unbind\|remove [--global]` | 管理项目稳定角色（如 `backend`、`reviewer`）并热替换底层 Harness/窗格/无头配置，支持 `--perm` 与 `--workspace-mode`；加 `--global` 管理用户级全局模板（`~/.config/chflow/roles.yaml`），首次 `bind` / `send --spawn` 自动懒实例化到项目。绑定窗格关闭或会话退出后自动回到 `unbound` 待命，也可用 `.chflow/project.yaml` 声明项目预设。 |
-| `prune [--tasks] [--project ID]` | 清理 Herdr 中已关闭且无活跃任务的离线窗格记录；加 `--tasks` 一并归档清理已终结的历史任务。 |
-| `start [name] --kind codex\|claude\|pi\|agy` | 建交互工位；用 `--resume <id\|last>` 恢复已有会话，可选 `--role <role>` 与 `--project <id>`。用 `--place pane\|split\|tab\|workspace` 布局，`--worktree <branch>` 隔离变更（使用 `workspace` 布局），`--session <name>` 指定 Herdr session，`--machine <profile>` 跨机。按工位能力传 `--model`、`--effort`、Pi `--provider`、`--perm` 或 `--workspace-mode`。 |
+| `role list\|set\|start\|bind\|unbind\|remove [--global]` | 管理项目稳定角色（含 1:N Role Pool）与全局模板（`~/.config/chflow/roles.yaml`）。`role set` 支持 `--perm`、`--workspace-mode`、`--attended`/`--unattended`、`--max-retries`、`--max-sessions`、`--pool-strategy idle-first\|least-context\|round-robin`；`role start <role>` 直接按预设启动并绑定；`role bind` 支持 `--add` 追加槽位或 `--replace <pane\|slot>` 替换单槽，`role unbind` 支持 `--pane`/`--slot` 解绑单槽。 |
+| `prune [--tasks] [--deliveries] [--retries] [--projects] [--audit] [--all] [--dry-run] [--vacuum] [--project ID]` | 清理离线窗格及可回收的 SQLite 历史记录（始终保护活跃任务、待投递回执及未结单父链）；`--dry-run` 仅统计不删除，`--vacuum` 压缩 WAL 与库文件。 |
+| `start [name] --kind codex\|claude\|pi\|agy` | 建交互工位（省略 `name` 时不生成 `kind-<6hex>` 噪声名）；用 `--resume <id\|last>` 恢复已有会话，可选 `--role <role>` 与 `--project <id>`。Codex `readonly` 自动挂载 `--reply-only` MCP；遇目录信任确认返回 `trust_required`（退出码 2）。 |
 | `adopt <pane> [--name ALIAS] [--takeover]` | 纳管已在线工位，按需指定 `--role`、`--project`、`--perm`、`--workspace-mode` 或 `--controller <pane>`；显式接管会带走未投递回执。 |
-| `handoff <pane_or_task> --to <new_pane>` | 移交控制权及排队回执；可传 `--to-machine` / `--to-session` 和 `--notify-old`。 |
-| `switch <target>` | 切换工位模型、effort、provider、权限或工作区原生基底（`--workspace-mode`）；支持 `--restart`（按 Harness 发 `/quit` 或 `/exit` 并具备分级退出与启动失败自动回退）、`--auto-restart`（忙碌时预约空闲后自动重启）与 `--force`（强制中断当前回合并立即重启）。 |
-| `send <role\|target>` | 用 `--brief <text>` 或 `--brief-file <path>` 派发；优先按当前项目角色名解析，未绑定角色默认拦截（显式 `--spawn` 可按预设拉起）。`--task <id>` 追问，`--watch` 监看或 `--wait` 同步等待，`--perm` / `--workspace-mode` 显式覆盖权限。 |
-| `reply <task>` | Worker 用 `--attempt <id>` 和 `--ok` / `--fail` / `--question` / `--progress` 回执；`--note <text>` 为一句话摘要，正文用 `--out` 或 `--body`。 |
+| `handoff <pane_or_task> --to <new_pane>` | 移交控制权、排队回执与后代嵌套任务祖先链；可传 `--to-machine` / `--to-session` 和 `--notify-old`。 |
+| `switch <target>` | 切换工位（支持 `<project>/<role>`）模型、effort、provider、权限或工作区原生基底（`--workspace-mode`）；支持 `--restart`（含零轮次新建工位直启与启动失败自动回退）、`--fresh`（不恢复旧对话，全新重启）、`--auto-restart`（忙碌时预约空闲后自动重启）与 `--force`（强制中断立即重启）。 |
+| `compact <target>` / `reset <target>` | 受控会话维护：`compact` 向空闲且无输入草稿的工位发送 `/compact`（Codex 确认菜单后自动补第二次 Enter）；`reset` 在无草稿且空闲时通过 `--fresh` 启动全新上下文会话。 |
+| `send <role\|target>` | 用 `--brief <text>` 或 `--brief-file <path>` 派发；优先按当前项目角色名（或 `<project>/<role>`）解析，多实例池按策略自动选槽或用 `--slot`/`--pane` 定向，未绑定角色默认拦截（加 `--spawn` 拉起）。支持 `--task <id>` 追问、`--parent-task <id>` 嵌套挂接、`--watch` / `--wait`、`--perm` / `--workspace-mode`。 |
+| `reply <task>` | Worker 用 `--attempt <id>` 和 `--ok` / `--fail` / `--question` / `--progress` 回执；`--note <text>` 为一句话摘要，正文用 `--out` 或 `--body`。AGY 过宽限期后若原工作窗格补交合法 `out` 可触发一次同轮修正。 |
 | `wait <target_or_task> [--timeout S]` | 等待任务或工位推进。 |
 | `watch <task>` | 把已有活跃任务纳入 Daemon 监看。 |
-| `run --kind codex\|claude\|pi` | 用 `--brief` / `--brief-file` 执行一次性任务；`--transport exec\|print\|rpc` 按 Harness 选择，`--bg` 异步执行。 |
-| `respond <task> --expect-visible <substr>` | 针对明确授权的阻塞项受控按键或输入；按需用 `--key`、`--text`、`--submit-key`。 |
+| `run --kind codex\|claude\|pi` | 用 `--brief` / `--brief-file` 执行一次性无头任务；支持 `--perm`、`--model`、`--effort`、`--provider`（Pi）、`--transport exec\|print\|rpc`、`--parent-task <id>` 与 `--bg` 异步执行。Pi 失败/超时不会把工具调用前导 JSON 污染写入 `out`。 |
+| `respond <task> --expect-visible <substr>` | 针对明确授权的阻塞项受控按键或输入（`blocked(quota)` 严格禁止代按）；按需用 `--key`、`--text`、`--submit-key`。 |
 | `inspect <task>` | 查看信箱路径和状态；`--diag` 找诊断，主动用 `--screen [--lines N]` 才读屏。 |
 | `resume <task> [--brief TEXT]` | 从保存的会话续跑。 |
 | `retry <task>` | 立即重试，或用 `--at` / `--after` 定时；`--switch` 显式换渠道接力。 |
-| `finish <task> --ok\|--fail` | 核验后结单，按需附 `--note` 和 `--attempt`。 |
-| `cancel <task> [--close-pane] [--reconcile]` | 取消任务、队列与重试计划；可关窗或核对未知关窗状态。 |
-| `list [--all] [--panes] [--project ID]` | 查看任务、待投递队列、重试计划、项目角色和受管/未纳管窗格（支持按 `--project` 筛选）。 |
-| `inbox [pane]` | 查看当前或指定窗格的排队回执，含 `deferred_user_typing`。 |
+| `finish <task> --ok\|--fail [--cascade-cancel]` | 核验后结单，按需附 `--note` 和 `--attempt`；存在未结单嵌套子任务时加 `--cascade-cancel` 一并取消。 |
+| `cancel <task> [--close-pane] [--reconcile] [--cascade-cancel]` | 取消任务、队列与重试计划；支持 `--cascade-cancel` 递归取消活跃子任务，可关窗或核对未知关窗状态。 |
+| `list [--all] [--brief] [--recent N] [--panes] [--project ID] [--all-projects]` | 默认按当前项目倒序显示活跃与未结单任务（不带 `audit`）；`--brief` 仅输摘要、`--all` 含历史终态、`--all-projects` 跨项目查看。 |
+| `audit [--task ID] [--project ID] [--limit N]` | 按需分页查询 Daemon 审计事件（保留原生 `detail`，同时提供可读双轨坐标 `pane_ref`，不再混入默认 `health` / `status` / `list` 输出）。 |
+| `inbox [pane]` | 查看当前或指定窗格的排队回执，附 `waiting_reason`（`recipient_busy` / `user_typing` / `operator_paused` / `debounce`）与 `waiting_sec`。 |
 | `flush [pane]` | 拉取该窗格回执的合并摘要并标记已消费，保留当前输入草稿。 |
-| `health [target_or_task]` | 以 Herdr 实时在线窗格为真值检查 Daemon、Herdr、项目、角色、工位和任务状态。 |
-| `status [-w] [--project ID]` / `top` | 展示彩色紧凑全局状态（含多项目摘要、角色表与内置 WebUI 链接）；`top` 或 `status -w` 进入基于 Daemon 推送的零读屏实时看板（支持 `q/o/a/p/f/r/x` 热键）。 |
-| `ui [--open]` / `open` | 打印或直接打开 Daemon 内置常驻 Web 控制台（默认 `127.0.0.1:4317`，冲突自动回退）；传 `--port`/`--host`/`--session`/`--machine` 可另起独立实例，非回环开放需 `--allow-remote` 并自动启用访问令牌鉴权（若要切换常驻 Daemon 的远程监听参数，先在确认无进行中任务后执行 `chflow daemon stop`，再以 `CHFLOW_UI_HOST`/`CHFLOW_UI_ALLOW_REMOTE=1` 重启；带 `?token=` 的链接属于可复用登录凭据，请勿公开分享）。 |
-| `approve` / `perm` / `queue` / `view` | 面向人类交互终端的快捷接管指令（不进 MCP）：一键放行阻塞、切换五档权限（可选 `--workspace-mode`）、暂停/强推/清理投递队列、以及只读查阅任务信箱（`brief`/`reply`/`diag`）。 |
-| `mcp [--enable-respond\|--no-respond]` | 启动 Stdio MCP 薄代理，复用同一 Daemon。 |
+| `health [target_or_task] [--include-audit] [--all-projects] [--context]` | 默认返回当前项目瘦身状态（零读屏、不含 `audit`），带 `<workspace>:<Tab>:<pane>` 可读坐标（`pane_locator`）并保留 Herdr 原生 `pane_id`；加 `--context` 按需对在线空闲工位采样上下文占比（30 秒缓存）。 |
+| `status [-w] [--project ID] [--all-projects] [--context]` / `top` | 展示彩色紧凑全局状态（含多项目摘要、角色池、双轨坐标 `<workspace>:<Tab>:<pane> (pane_id)`、`[ctrl]` 解耦与内置 WebUI 链接）；`top` 或 `status -w` 进入基于 Daemon 推送的零读屏实时看板（支持 `q/o/a/p/f/r/x` 热键）。 |
+| `ui [--open]` / `open` | 打印或直接打开 Daemon 内置常驻 Web 控制台（Material Design 3 黑白极简高对比主题、动态分层多跳 DAG、1:N 角色池分组多槽节点、双轨窗格坐标、上下文占比、额度倒计时、按需分页历史与未纳管窗格收纳托盘）。非回环开放需 `--allow-remote` 并启用访问令牌鉴权（带 `?token=` 的链接为可复用凭据，请勿公开分享）。 |
+| `approve` / `perm` / `queue` / `view` | 面向人类交互终端的快捷接管指令（不进 MCP）：一键放行阻塞（禁止放行额度阻塞）、切换五档权限（可选 `--workspace-mode`）、暂停/强推/清理投递队列、以及只读查阅任务信箱（`brief`/`reply`/`diag`）。 |
+| `mcp [--enable-respond\|--no-respond\|--reply-only]` | 启动 Stdio MCP 薄代理，复用同一 Daemon；`--reply-only` 仅暴露 `flow_reply`（供只读 Worker 窗格回执，严格校验 Herdr 窗格身份与 `--attempt`）。 |
 
 退出码：`0` 成功（含 `reply` 成功落盘并异步入队，JSON 中以 `queued: true` 标明排队态）；`1` 运行错误、合规拦截或身份漂移；`2` 目标阻塞或等待中的阻断态；`3` 等待超时；`64` CLI 语法错误；`130` / `143` 对应信号中断。
 

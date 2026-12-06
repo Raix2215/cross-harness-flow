@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { renderHelp, renderReply, renderStatusSnapshot, runTopDashboard, type UiSnapshotData } from './cli-render.js';
 import { commandOptions, invocation, optionsFor, parse, syntax, ttyOperator } from './commands.js';
+import { briefRole } from './snapshots.js';
 import { route } from './herdr.js';
 import { context, openPeer, requestTimeout, type DaemonInfo, type Peer, type UiInfo } from './ipc.js';
 import { failure, FlowError, success, VERSION, type Invocation, type Reply } from './types.js';
@@ -48,7 +49,7 @@ async function connected(run:(peer:Peer,signal:AbortSignal)=>Promise<void>){
 
 async function top(peer:Peer,inv:Invocation,signal:AbortSignal){
   const ctx={...inv.ctx,route:route(inv),operator:operator||undefined};
-  const scoped={ctx,opts:{project:inv.opts.project}};
+  const scoped={ctx:method==='top'?ctx:{...ctx,operator:undefined},opts:inv.opts};
   const fetchSnapshot=async()=>data<UiSnapshotData>(await peer.call('ui.snapshot',scoped,45000,signal));
   const {ui_url}=data<DaemonInfo>(await peer.call('ping',{},5000,signal));
   data(await peer.call('ui.subscribe',scoped,45000,signal));
@@ -80,7 +81,7 @@ try{
   else if(!method){
     if(!tty||useJson)help();
     else await connected(async(peer,signal)=>{
-      const snap=data<UiSnapshotData>(await peer.call('ui.snapshot',{ctx:context(),opts:{}},45000,signal));
+      const snap=data<UiSnapshotData>(await peer.call('ui.snapshot',{ctx:context(),opts:{recent:'5'}},45000,signal));
       process.stdout.write(renderStatusSnapshot(snap,{tty:true,uiUrl:snap.daemon?.ui_url}));
     });
   }else if(method==='stop'||method==='quit'){
@@ -100,7 +101,7 @@ try{
       try{render(peer?await peer.call(api!,action==='stop'?{opts:{force:rest.includes('--force')}}:undefined):success({running:false}),method);}finally{peer?.close();}
     }
   }else if(method==='mcp'){
-    if(args.some(a=>!['--enable-respond','--no-respond'].includes(a)))syntax('Usage: chflow mcp [--enable-respond | --no-respond]');
+    if(args.some(a=>!['--enable-respond','--no-respond','--reply-only'].includes(a)))syntax('Usage: chflow mcp [--enable-respond | --no-respond | --reply-only]');
     await (await import('./mcp.js')).mcp(args);
   }else{
     const ctx=context();
@@ -109,6 +110,8 @@ try{
       ctx.operator=true;
     }
     const parsed=await parse(method,args,ctx),{inv}=parsed;
+    if(!useJson&&!inv.opts.all&&inv.opts.recent===undefined&&['status','list','health','top'].includes(method))
+      inv.opts.recent='5';
     if(method==='ui'||method==='open'){
       if(method==='open')inv.opts.open=true;
       if(['port','host','session','machine','allow_remote','standalone'].some(key=>inv.opts[key]!==undefined))
@@ -124,7 +127,14 @@ try{
         if(method==='top'||method==='status'&&inv.opts.watch)await top(peer,inv,signal);
         else{
           const api=method==='status'?'ui.snapshot':parsed.method;
-          render(await peer.call(api,inv,requestTimeout(api,inv.opts),signal),method);
+          const reply=await peer.call(api,inv,requestTimeout(api,inv.opts),signal);
+          if(api==='role.list'&&inv.opts.brief&&reply.ok){
+            const rows=reply.data as {roles?:Parameters<typeof briefRole>[0][];global_roles?:Array<{role:string;default_perm?:string;default_model?:string}>};
+            reply.data=rows.roles?{roles:rows.roles.map(briefRole)}:{scope:'global',global_roles:rows.global_roles?.map(r=>({
+              role:r.role,default_perm:r.default_perm,default_model:r.default_model,
+            }))};
+          }
+          render(reply,method);
         }
       });
     }

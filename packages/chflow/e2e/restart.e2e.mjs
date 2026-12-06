@@ -6,7 +6,7 @@ import {setTimeout as sleep} from 'node:timers/promises';
 import {createFixture, eventually} from './fake-herdr.mjs';
 const env={CHFLOW_EXIT_GRACE_MS:'70',CHFLOW_EXIT_STEP_MS:'45',CHFLOW_SHELL_SETTLE_MS:'15'};
 async function command(fx,args,code=0){const r=await fx.cli(args);assert.equal(r.code,code,r.stdout+'\n'+r.stderr);return r.json;}
-const health=fx=>command(fx,['health']);
+const health=(fx, ...opts)=>command(fx,['health', ...opts]);
 const pane=async(fx,id)=>(await health(fx)).managed_panes.find(p=>p.pane_id===id);
 async function worker(fx,kind='pi',name='restart-worker'){
   return command(fx,['start',name,'--kind',kind,'--perm','ask']);
@@ -55,8 +55,8 @@ test('E2E-35 protected restart, exit escalation, retry and rollback preserve pan
     const view=await health(fx);assert.equal(view.managed_panes.find(x=>x.pane_id===p.pane_id).restarting,true);
     assert.equal(view.roles.find(x=>x.role==='restart-role').binding_mode,'pane');
     await running;
-    const final=await health(fx);assert.equal(final.roles.find(x=>x.role==='restart-role').pane_id,p.pane_id);
-    assert.ok(!final.audit?.some(x=>x.event==='pane_pruned'&&x.detail===p.pane_id));
+    const final=await health(fx,'--include-audit');assert.equal(final.roles.find(x=>x.role==='restart-role').pane_id,p.pane_id);
+    assert.ok(!final.audit.some(x=>x.event==='pane_pruned'&&x.detail===p.pane_id));
     const exit=fx.herdr.prompts.find(x=>x.text==='/quit');assert.ok(restarts(fx,p.pane_id).at(-1).at-exit.completedAt>=10);
   });
   await t.test('stuck graceful exit escalates through pane keys to ctrl+d',async t=>{
@@ -87,7 +87,7 @@ test('E2E-35 protected restart, exit escalation, retry and rollback preserve pan
     fx.herdr.failNext('agent.start',{code:'spawn_failed'});fx.herdr.failNext('agent.start',{code:'spawn_failed'});
     const result=await command(fx,['switch',p.pane_id,'--perm','readonly','--restart','--timeout','4'],1);
     assert.equal(result.error.code,'restart_rolled_back');assert.equal(result.error.details.rolled_back,true);assert.equal(result.error.details.restored_perm,'ask');
-    const s=await health(fx),saved=s.managed_panes.find(x=>x.pane_id===p.pane_id);
+    const s=await health(fx,'--include-audit'),saved=s.managed_panes.find(x=>x.pane_id===p.pane_id);
     assert.equal(saved.native_perm,'ask');assert.equal(saved.perm,'ask');assert.deepEqual(saved.agent_session,p.agent_session);
     assert.equal(s.roles.find(x=>x.role==='restart-role').pane_id,p.pane_id);assert.equal(saved.last_restart_error,'spawn_failed');
     assert.ok(s.audit.some(x=>x.event==='pane_restart_rolled_back'));
@@ -98,7 +98,7 @@ test('E2E-35 protected restart, exit escalation, retry and rollback preserve pan
     for(let i=0;i<3;i++)fx.herdr.failNext('agent.start',{code:'spawn_failed'});
     const failed=await command(fx,['switch',p.pane_id,'--perm','readonly','--restart','--timeout','4'],1);
     assert.equal(failed.error.code,'restart_failed');assert.equal(failed.error.details.rolled_back,false);
-    const s=await health(fx);assert.ok(s.managed_panes.some(x=>x.pane_id===p.pane_id&&x.last_restart_error));
+    const s=await health(fx,'--include-audit');assert.ok(s.managed_panes.some(x=>x.pane_id===p.pane_id&&x.last_restart_error));
     assert.equal(s.roles.find(x=>x.role==='restart-role').pane_id,p.pane_id);
     assert.ok(s.audit.some(x=>x.event==='pane_restart_rollback_failed'));
   });
@@ -108,10 +108,10 @@ test('E2E-35 protected restart, exit escalation, retry and rollback preserve pan
     const result=await command(fx,['switch',p.pane_id,'--perm','auto-workspace','--restart','--allow-last','--timeout','4']);
     assert.equal(result.native_perm,'auto-workspace');assert.ok(fx.herdr.keys.some(x=>x.method==='agent.send-keys'&&x.keys.includes('enter')));
     const before=fx.herdr.keys.length;
-    const failed=await command(fx,['switch',p.pane_id,'--perm','auto','--restart','--allow-last','--timeout','4'],1);
-    assert.equal(failed.error.code,'restart_rolled_back');
-    const rollback=restarts(fx,p.pane_id).at(-1);
-    assert.ok(fx.herdr.keys.slice(before).filter(x=>x.method==='agent.send-keys').every(x=>x.at>=rollback.at),'Native auto never confirms folder trust; only rollback may confirm');
+    const failed=await command(fx,['switch',p.pane_id,'--perm','auto','--restart','--allow-last','--timeout','4'],2);
+    assert.equal(failed.error.code,'trust_required');
+    assert.equal(failed.error.details.trust_prompt,true);
+    assert.equal(fx.herdr.keys.slice(before).filter(x=>x.method==='agent.send-keys').length,0,'Native auto never confirms folder trust');
   });
   await t.test('invalid launch arguments fail before exit or any interrupt key',async t=>{
     const fx=await createFixture(t,{env});const p=await worker(fx);const n=fx.herdr.keys.length;
@@ -189,7 +189,7 @@ test('E2E-36 idle scheduling, cancellation, force and GUI rollback use the prote
     await api.action('set_perm',p.pane_id,{perm:'readonly',auto_restart:true});
     fx.herdr.failNext('agent.start',{code:'spawn_failed'});fx.herdr.failNext('agent.start',{code:'spawn_failed'});
     fx.herdr.setAgent(p.pane_id,{agent_status:'idle'});
-    await eventually(async()=>{const s=await health(fx);return s.audit.some(x=>x.event==='pane_auto_restart_failed');});
+    await eventually(async()=>{const s=await health(fx,'--include-audit');return s.audit.some(x=>x.event==='pane_auto_restart_failed');});
     const saved=await pane(fx,p.pane_id);assert.equal(saved.native_perm,'ask');assert.equal(saved.pending_restart,null);assert.equal(saved.last_restart_error,'spawn_failed');
     const count=restarts(fx,p.pane_id).length;await sleep(650);await health(fx);assert.equal(restarts(fx,p.pane_id).length,count);
   });

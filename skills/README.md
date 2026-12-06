@@ -1,6 +1,6 @@
-# 跨 Harness Workflow Skill（v3.6）
+# 跨 Harness Workflow Skill（v3.7）
 
-[`cross-harness-flow/`](./cross-harness-flow/) 是纯文档 Skill，通过 `chflow` 与 [Herdr](https://github.com/herdrdev/herdr) 协同 Pi、Codex、Claude Code 和 Antigravity。CLI、项目级 MCP 与随 Daemon 常驻的纯黑白极简 Web 控制台共享懒启动的 Daemon；任务正文经工作区 `.chflow/` 信箱交接。
+[`cross-harness-flow/`](./cross-harness-flow/) 是纯文档 Skill，通过 `chflow` 与 [Herdr](https://github.com/herdrdev/herdr) 协同 Pi、Codex、Claude Code 和 Antigravity。CLI、项目级 MCP 与随 Daemon 常驻的 Material Design 3 纯黑白极简 Web 控制台共享懒启动的 Daemon；任务正文经工作区 `.chflow/` 信箱交接。
 
 - [Skill 入口](./cross-harness-flow/SKILL.md)：四层工作流架构、全局/项目角色懒实例化、高自主默认推导、五档权限与恢复流程。
 - [操作手册](./cross-harness-flow/references/operations.md)：全局模板、五档权限与 `--workspace-mode`、免提权及跨机安装、命令速查、项目级 MCP 模板和排障。

@@ -91,14 +91,14 @@ test('E2E-34 ask_question menus stay human-controlled under yolo and permission 
   assert.equal(adopted.code, 0, adopted.stderr);
   fx.herdr.setAgent(pane, { agent_status: 'blocked', screen: menu });
   await eventually(async () => {
-    const result = await fx.cli(['health']);
+    const result = await fx.cli(['health', '--include-audit']);
     return result.json.audit.some(e => e.event === 'pane_auto_approve_skipped' && e.detail === pane + ' kind=question');
   });
   assert.equal(fx.herdr.keys.filter(k => k.pane === pane).length, 0);
   const permissionSeq = fx.herdr.setAgent(pane, { agent_status: 'blocked', screen: permission, state_change_seq: fx.herdr.agents.get(pane).state_change_seq + 1 }).state_change_seq;
   await eventually(() => fx.herdr.keys.find(k => k.pane === pane));
   assert.deepEqual(fx.herdr.keys.find(k => k.pane === pane).keys, ['enter']);
-  await eventually(async () => (await fx.cli(['health'])).json.audit.some(e => e.event === 'pane_auto_approved' && e.detail === pane + ' seq=' + permissionSeq));
+  await eventually(async () => (await fx.cli(['health', '--include-audit'])).json.audit.some(e => e.event === 'pane_auto_approved' && e.detail === pane + ' seq=' + permissionSeq));
   fx.herdr.setAgent(pane, { agent_status: 'idle' });
   const sent = await fx.cli(['send', pane, '--task', 'human-menu', '--brief', 'Wait for a human choice.', '--perm', 'yolo', '--attended']);
   assert.equal(sent.code, 0, sent.stderr);

@@ -18,8 +18,8 @@ const FAVICON_LINK = `<link rel="icon" type="image/svg+xml" href="data:image/svg
 const APP_CORE_TOP = String.raw`
 (function(){
 'use strict';
-const BOOT = window.__CHFLOW_BOOT__ || { mode: 'preview', version: '3.6.3' };
-const ic = (name, cls='') => '<svg class="ic ' + cls + '"><use href="#i-' + name + '"/></svg>';
+const BOOT = window.__CHFLOW_BOOT__ || { mode: 'preview', version: '3.7.0' };
+const ic = (name, cls='') => '<svg class="ic ' + cls + '" aria-hidden="true" focusable="false"><use href="#i-' + name + '"/></svg>';
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
 const TERMINAL_STATES = new Set(['succeeded','failed','cancelled']);
 const PENDING_QUEUE = new Set(['queued','deferred_user_typing','paused_by_operator','delivering','pending_unreachable']);
@@ -188,6 +188,15 @@ function fmtEta(ts, now){
   if (sec < 60) return sec + ' 秒后';
   return Math.floor(sec / 60) + ' 分 ' + (sec % 60) + ' 秒后';
 }
+function fmtElapsed(start,now=Date.now()){
+  if (!start) return '';
+  const seconds=Math.max(0,Math.floor((now-start)/1000));
+  if (seconds<60) return seconds+' 秒';
+  const minutes=Math.floor(seconds/60);
+  if (minutes<60) return minutes+' 分 '+(seconds%60)+' 秒';
+  return Math.floor(minutes/60)+' 小时 '+(minutes%60)+' 分';
+}
+
 function fmtClock(ts){
   if (!ts) return '--:--:--';
   const d = new Date(ts);
@@ -271,12 +280,83 @@ const state = {
   fileCache: {},
   fileInFlight: {},
   lastFileSeq: 0,
+  history: new Map(),
+  observedOpen: new Set(BOOT.mode==='preview'?['acme-api']:[]),
   dag: { tx: 24, ty: 14, scale: 0.85, offsets: persistedDag.offsets, laneOffsets: persistedDag.laneOffsets, laneSizes: persistedDag.laneSizes, fitted: false, expanded: false },
   lastLayout: null
 };
+const pendingActions=new Set();
+const mutations=new Set([
+  'approveTask','denyTask','sendKey','sendTermText','setPerm','setWorkspaceMode','restartApplyPerm','scheduleAutoRestart',
+  'cancelRestart','confirmForceRestart','finishTask','cancelTask','unbindRole','removeRole','pushQueue','consumeQueue',
+  'dropQueue','cancelRetry','pauseRecipient','resumeRecipient','flushPane','adoptPane','adoptAsController','convertToWorker',
+  'confirmAssignProject','resetPaneProject','confirmPersistProject','releasePane','bindMatchedPane','confirmBindPane','pruneNow',
+  'confirmStopDaemon','compactPane','resetPane','confirmSwap','confirmNewRole','confirmDispatch','retryHistory',
+]);
+
+const terminalControlActions=new Set(['approveTask','denyTask','sendKey','sendTermText']);
+const actionKey=el=>JSON.stringify(Object.entries(el.dataset).filter(([key])=>key!=='busyDisabled').sort());
+const busyKey=el=>{
+  const act=el.dataset?.action||'';
+  return terminalControlActions.has(act)?'terminal_control:'+(el.dataset.target||el.dataset.id||''):actionKey(el);
+};
+function enhanceControls(root=document){
+  for(const field of root.querySelectorAll('.field')){
+    const label=field.querySelector('label:not([for])'), input=field.querySelector('input[id],select[id],textarea[id]');
+    if (label&&input&&!label.contains(input)) label.htmlFor=input.id;
+  }
+  for (const button of root.querySelectorAll('button')){
+    if (!button.textContent.trim()&&!button.hasAttribute('aria-label')&&button.title) button.setAttribute('aria-label',button.title);
+    if (pendingActions.has(busyKey(button))){
+      if (!button.disabled) button.dataset.busyDisabled='1';
+      button.disabled=true;
+      button.setAttribute('aria-busy','true');
+    } else if (button.hasAttribute('aria-busy')){
+      if (button.dataset.busyDisabled==='1'){button.disabled=false;delete button.dataset.busyDisabled;}
+      button.removeAttribute('aria-busy');
+    }
+  }
+}
+function focusKey(el){
+  if (!el || el===document.body) return '';
+  return el.id?'id:'+el.id:el.dataset?.action?'action:'+actionKey(el):
+    el.dataset?.nodeId?'node:'+el.dataset.nodeId:'';
+}
+function focusByKey(key){
+  if (!key) return;
+  const hit=key.startsWith('id:')?document.getElementById(key.slice(3)):
+    [...document.querySelectorAll('[data-action],[data-node-id]')].find(el=>focusKey(el)===key);
+  hit?.focus({preventScroll:true});
+}
+let modalOpener,drawerOpener='',drawerFocusPending=false,modalOpenerKey='';
 function syncOverlayLock(){
-  const modalRoot = document.getElementById('modal-root');
-  document.body.classList.toggle('overlay-open', Boolean(state.drawer) || Boolean(modalRoot && modalRoot.innerHTML.trim()));
+  const modal=document.querySelector('#modal-root .modal');
+  const open=Boolean(state.drawer || modal);
+  document.body.classList.toggle('overlay-open',open);
+  document.querySelector('.topbar').inert=open;
+  document.querySelector('main').inert=open;
+  document.getElementById('drawer').inert=Boolean(modal)||!state.drawer;
+}
+function showDrawer(selection,trigger){
+  if (!state.drawer) drawerOpener=focusKey(trigger || document.activeElement);
+  state.drawer={...selection,tab:'overview'};
+  drawerFocusPending=true;
+  render();
+}
+function closeDrawer(){
+  state.drawer=null;
+  render();
+  focusByKey(drawerOpener);
+}
+function finalizeDrawer(drawer){
+  enhanceControls(drawer);
+  if (drawerFocusPending){
+    drawerFocusPending=false;
+    const slot=drawer.querySelector('.slot-selected');
+    if (slot) slot.scrollIntoView({block:'nearest'});
+    const focus=slot?slot.querySelector('button'):drawer.querySelector('[data-action="closeDrawer"]');
+    focus?.focus({preventScroll:true});
+  }
 }
 
 let es = null, reconnectTimer = null, reconnectDelay = 1200;
@@ -303,6 +383,61 @@ async function apiAction(action, target, opts){
     throw err;
   }
   return body.data;
+}
+
+const auditUrl='/api/audit?limit=100';
+const queueUrl='/api/queue?all=1';
+const tasksUrl=project=>'/api/tasks?state=all&limit=100&project='+encodeURIComponent(project);
+
+function historyRows(url,field){
+  if (BOOT.mode === 'preview') return getSnap()[field] || [];
+  return state.history.get(url)?.data?.[field] || [];
+}
+
+function historyStatus(url,empty){
+  const row=state.history.get(url);
+  if (row?.error){
+    return '<div class="history-state" role="status">'+esc('读取失败 · '+row.error)+
+      '<button class="btn sm tonal" data-action="retryHistory" data-url="'+esc(url)+'">重试</button></div>';
+  }
+  return esc(BOOT.mode==='preview'||row?.data?empty:'正在读取…');
+}
+
+function refreshHistory(){
+  if (BOOT.mode !== 'live' || !state.connected) return;
+  const urls = new Set();
+  if (state.tab === 'audit' || state.drawer?.tab === 'activity') urls.add(auditUrl);
+  if (state.tab === 'queue') urls.add(queueUrl);
+  const drawer=state.drawer;
+  if (drawer?.tab==='mail' || drawer?.tab==='activity'){
+    const node=drawer.kind==='worker'?findWorkerByNodeId(drawer.nodeId):findCtrlByNodeId(drawer.nodeId);
+    if (node) urls.add(tasksUrl(node.projectId));
+  }
+  for (const url of urls){
+    const row=state.history.get(url) || {};
+    const seq=getSnap().seq;
+    if (row.pending || row.error || row.seq===seq) continue;
+    row.pending=true;
+    row.seq=seq;
+    state.history.set(url,row);
+    void fetch(url,{cache:'no-store'}).then(async res=>{
+      const body=await res.json();
+      if (!res.ok || !body.ok) throw new Error(body.error?.message || 'HTTP '+res.status);
+      row.data=body.data;
+      row.error=undefined;
+    }).catch(err=>{row.error=err.message;}).finally(()=>{
+      row.pending=false;
+      if (!state.connected || state.history.get(url)!==row) return;
+      const focused=focusKey(document.activeElement);
+      const view=document.getElementById('view');
+      if (state.tab==='audit' && url===auditUrl) view.innerHTML=renderAuditView();
+      if (state.tab==='queue' && url===queueUrl) view.innerHTML=renderQueueView();
+      enhanceControls(view);
+      if (state.drawer?.tab==='activity' || state.drawer?.tab==='mail') renderDrawer();
+      if (document.activeElement===document.body) focusByKey(focused);
+      if (row.seq!==getSnap().seq) refreshHistory();
+    });
+  }
 }
 
 async function loadTaskFile(taskId, kind, turn, force){
@@ -332,8 +467,10 @@ async function loadTaskFile(taskId, kind, turn, force){
 
 function refreshOpenDrawerFiles(){
   if (!state.drawer || state.drawer.kind !== 'worker') return;
-  const w = findWorkerByNodeId(state.drawer.nodeId);
-  if (!w) return;
+  const worker=findWorkerByNodeId(state.drawer.nodeId);
+  if (!worker) return;
+  const slot=worker.sessions?.find(s=>s.slot===state.drawer.slot);
+  const w=slot?slotWorker(worker,slot):worker;
   if (state.drawer.tab === 'mail'){
     const list = tasksForWorker(w);
     const mailTask = list.find(t => t.task === state.drawer.taskId) || w.task || list[0];
@@ -343,7 +480,7 @@ function refreshOpenDrawerFiles(){
     void loadTaskFile(mailTask.task, 'brief', curTurn, true);
     void loadTaskFile(mailTask.task, 'out', curTurn, true);
   } else if (state.drawer.tab === 'overview' && w.status === 'blocked' && w.task){
-    void loadTaskFile(w.task.task, 'diag', w.task.turn || 1, true);
+    if(!w.quota) void loadTaskFile(w.task.task, 'diag', w.task.turn || 1, true);
   }
 }
 
@@ -356,7 +493,7 @@ async function connectLive(){
   try {
     const res = await fetch('/api/snapshot');
     const body = await res.json();
-    if (body.ok && body.data){ state.snap = body.data; state.connected = true; render(); }
+    if (body.ok && body.data){ state.snap = body.data; state.history.clear(); state.connected = true; render(); }
   } catch { state.connected = false; render(); }
 
   es = new EventSource('/api/events');
@@ -400,7 +537,7 @@ async function connectLive(){
   };
 }
 
-function getSnap(){ return state.snap || { projects: [], roles: [], global_roles: [], managed_panes: [], unmanaged_live_agents: [], controller_views: [], tasks: [], queue: [], scheduled_retries: [], paused_recipients: [], audit: [], daemon: {} }; }
+function getSnap(){ return state.snap || { projects: [], roles: [], global_roles: [], managed_panes: [], unmanaged_live_agents: [], controller_views: [], observed_sessions: [], tasks: [], queue: [], scheduled_retries: [], paused_recipients: [], audit: [], daemon: {} }; }
 function isProjectActiveOnCanvas(p){
   const snap = getSnap();
   if (p.live_panes > 0 || p.active_tasks > 0 || (p.controllers && p.controllers.length > 0)) return true;
@@ -416,10 +553,12 @@ function visibleProjects(){
 function projectName(pid){
   return (getSnap().projects || []).find(p => p.project_id === pid)?.name || pid || 'default';
 }
-function findPaneMeta(paneId){
+function findPaneMeta(paneId,route,terminal){
   if (!paneId) return null;
   const snap = getSnap();
-  return (snap.managed_panes || []).find(p => p.pane_id === paneId) || (snap.unmanaged_live_agents || []).find(a => a.pane_id === paneId) || null;
+  if (route&&snap.route&&!sameUiRoute(route,snap.route)) return null;
+  const matches=p=>p.pane_id===paneId&&(!terminal||p.terminal_id===terminal);
+  return (snap.managed_panes || []).find(matches) || (snap.unmanaged_live_agents || []).find(matches) || null;
 }
 function taskForRole(r){
   const tasks = getSnap().tasks || [];
@@ -432,8 +571,12 @@ function taskForRole(r){
 function taskForPane(p){
   return (getSnap().tasks || []).find(t => (t.pane_id === p.pane_id || t.pane === p.pane_id) && !TERMINAL_STATES.has(t.state));
 }
+function projectTasks(project){
+  const rows=[...historyRows(tasksUrl(project),'tasks'),...(getSnap().tasks || [])].filter(t=>t.project_id===project);
+  return [...new Map(rows.map(t=>[t.task,t])).values()];
+}
 function tasksForWorker(w){
-  const tasks = getSnap().tasks || [];
+  const tasks = projectTasks(w.projectId);
   const list = tasks.filter(t => {
     if (w.task && t.task === w.task.task) return true;
     if (w.role && t.project_id === w.projectId && t.role === w.role.role) return true;
@@ -477,14 +620,26 @@ function buildProjectWorkers(projectId){
   for (const t of (snap.tasks || []).filter(x => x.project_id === projectId && !TERMINAL_STATES.has(x.state))) if (t.controller?.pane) ctrlIds.add(t.controller.pane);
 
   const items = [];
+  const projectTasks=(snap.tasks || []).filter(t=>t.project_id===projectId);
+  const tasksById=new Map(projectTasks.map(t=>[t.task,t]));
+  const linked=new Set(projectTasks.filter(t=>!TERMINAL_STATES.has(t.state)).map(t=>t.task));
+  for (const id of linked){
+    const parent=tasksById.get(id)?.parent_task;
+    if (parent && tasksById.has(parent)) linked.add(parent);
+  }
+  const lineageTasks=projectTasks.filter(t=>linked.has(t.task));
   const boundPanes = new Set();
   const seenTasks = new Set();
 
   for (const r of (snap.roles || []).filter(x => x.project_id === projectId)){
     const task = taskForRole(r);
-    const pm = r.pane_id ? findPaneMeta(r.pane_id) : null;
-    if (r.pane_id) boundPanes.add(r.pane_id);
-    if (task) seenTasks.add(task.task);
+    const pm=findPaneMeta(r.pane_id,r.route,r.terminal_id);
+    const sessions=r.sessions || [];
+    const slot=sessions.find(s=>s.pane_id===r.pane_id&&(!r.terminal_id||r.terminal_id===s.terminal_id));
+    for (const s of sessions) if (!s.route || !snap.route || sameUiRoute(s.route,snap.route)) boundPanes.add(s.pane_id);
+    if (r.pane_id && (!r.route || !snap.route || sameUiRoute(r.route,snap.route))) boundPanes.add(r.pane_id);
+    const roleTasks=lineageTasks.filter(t=>t.role===r.role || (r.active_tasks || []).includes(t.task) || t===task);
+    for (const t of roleTasks) seenTasks.add(t.task);
     const wKind = task?.kind || r.kind || r.default_kind || 'codex';
     const wPerm = task?.perm || r.perm || r.default_perm || 'ask';
     const wNative = r.native_perm || pm?.native_perm || (r.binding_mode === 'headless' ? wPerm : 'unknown');
@@ -497,8 +652,8 @@ function buildProjectWorkers(projectId){
       name: r.role,
       rawRole: r.role,
       desc: r.description || (r.binding_mode === 'headless' ? '无头角色槽位' : '项目稳定角色'),
-      location: pm ? paneLoc(pm) : '',
-      projectId: r.project_id,
+      location:pm?paneLoc(pm):slot?.location_label || shortPath(slot?.cwd),
+      projectId:r.project_id,
       status: roleDisplayStatus(r, task),
       perm: wPerm,
       nativePerm: wNative,
@@ -509,18 +664,23 @@ function buildProjectWorkers(projectId){
       restarting: Boolean(r.restarting || pm?.restarting),
       lastRestartError: r.last_restart_error || pm?.last_restart_error || null,
       kind: wKind,
-      model: r.model || r.default_model || '',
+      model: r.model || r.default_model || '',effort:r.effort || r.default_effort,
       bindingMode: r.binding_mode,
       paneId: r.pane_id,
+      controller:task?.controller || r.controller,
       controllerPane: task?.controller?.pane || r.controller?.pane || null,
-      task, role: r
+      quota:quotaInfo(task)||r.quota_block,contextPct:r.context_pct,
+      configuredModel:r.configured_model,configuredEffort:r.configured_effort,
+      sessions,task,linkedTasks:roleTasks,role:r
     });
   }
 
   for (const p of (snap.managed_panes || []).filter(x => x.project_id === projectId && !x.role && !boundPanes.has(x.pane_id))){
     const task = taskForPane(p);
     // Avoid duplicating a live controller pane in the temporary worker column when it has no worker task
-    if (!task && (p.is_controller || ctrlIds.has(p.pane_id))) continue;
+    const paneTasks=lineageTasks.filter(t=>(t.pane_id || t.pane)===p.pane_id&&(!t.terminal || t.terminal===p.terminal_id));
+    if (!paneTasks.length && !task && (p.is_controller || ctrlIds.has(p.pane_id)) && (!p.controller || p.controller.pane===p.pane_id)) continue;
+    for (const t of paneTasks) seenTasks.add(t.task);
     if (task) seenTasks.add(task.task);
     const pKind = p.kind || 'codex';
     const pPerm = task?.perm || p.perm || 'ask';
@@ -545,16 +705,18 @@ function buildProjectWorkers(projectId){
       restarting: Boolean(p.restarting),
       lastRestartError: p.last_restart_error || null,
       kind: pKind,
-      model: p.model || '',
+      model: p.model || '',effort:p.effort,
       bindingMode: 'pane',
       paneId: p.pane_id,
+      controller:task?.controller || p.controller,
       controllerPane: task?.controller?.pane || p.controller?.pane || null,
-      task, pane: p
+      quota:quotaInfo(task)||p.quota_block,contextPct:p.context_pct,
+      task,linkedTasks:paneTasks,pane:p
     });
   }
 
-  for (const t of (snap.tasks || []).filter(x => x.project_id === projectId && !TERMINAL_STATES.has(x.state) && !seenTasks.has(x.task))){
-    const pm = t.pane_id || t.pane ? findPaneMeta(t.pane_id || t.pane) : null;
+  for (const t of lineageTasks.filter(x=>!seenTasks.has(x.task))){
+    const pm=findPaneMeta(t.pane_id || t.pane,t.route,t.terminal);
     const tKind = t.kind || 'codex';
     const tPerm = t.perm || 'ask';
     const tNative = pm?.native_perm || (t.mode === 'headless' ? tPerm : 'unknown');
@@ -563,7 +725,7 @@ function buildProjectWorkers(projectId){
       itemKind: 'task',
       isRole: Boolean(t.role),
       name: t.role ? t.role : (pm ? paneTitle(pm) : (t.name || t.task)),
-      desc: t.mode === 'headless' ? '一次性无头任务' : '活跃任务',
+      desc: t.mode === 'headless' ? '一次性无头任务' : (TERMINAL_STATES.has(t.state)?'上游任务':'活跃任务'),
       location: pm ? paneLoc(pm) : '',
       projectId: t.project_id,
       status: t.state === 'submitted' ? 'working' : t.state,
@@ -571,22 +733,51 @@ function buildProjectWorkers(projectId){
       nativePerm: tNative,
       permMode: pm?.perm_mode || effectivePermMode(tKind, tPerm, tNative),
       kind: tKind,
-      model: '',
+      model: t.launch?.model || '',effort:t.launch?.effort,
       bindingMode: t.mode === 'headless' ? 'headless' : 'pane',
       paneId: t.pane_id || t.pane,
+      controller:t.controller,
       controllerPane: t.controller?.pane || null,
-      task: t
+      quota:quotaInfo(t)||pm?.quota_block,contextPct:t.context_pct??pm?.context_pct,
+      task:t,linkedTasks:[t]
     });
   }
 
   return items;
 }
 
+function slotWorker(parent,s){
+  const pane=findPaneMeta(s.pane_id,s.route,s.terminal_id);
+  const linkedTasks=(parent.linkedTasks || []).filter(t=>t.task===s.active_task||
+    (t.slot!=null?t.slot===s.slot:(t.pane_id || t.pane)===s.pane_id&&
+      (!t.terminal||!s.terminal_id||t.terminal===s.terminal_id)&&(!t.route||!s.route||sameUiRoute(t.route,s.route))));
+  const task=(getSnap().tasks || []).find(t=>t.task===s.active_task) || linkedTasks.find(t=>!TERMINAL_STATES.has(t.state));
+  const controller=task?.controller || (s.controller===undefined?parent.controller:s.controller);
+  return {...parent,pane,slot:{...s,alias:s.alias || parent.role.role+'#'+s.slot},
+    nodeId:'slot:'+parent.projectId+':'+parent.role.role+':'+s.slot,drawerNodeId:parent.nodeId,
+    name:parent.role.role+'#'+s.slot,paneId:s.pane_id,kind:s.kind || parent.kind,
+    model:s.model ?? pane?.model,effort:s.effort ?? pane?.effort,location:s.location_label || paneLoc(pane),
+    status:paneDisplayStatus({live:s.live,agent_status:s.agent_status},task),
+    perm:task?.perm || pane?.perm || s.perm || parent.perm,contextPct:s.context_pct,
+    nativePerm:pane?.native_perm || 'unknown',workspaceMode:pane?.workspace_mode || defaultWorkspaceMode(s.kind || parent.kind),
+    nativeWorkspaceMode:pane?.native_workspace_mode,permMode:pane?.perm_mode,
+    pendingRestart:pane?.pending_restart || null,restarting:Boolean(pane?.restarting),lastRestartError:pane?.last_restart_error || null,
+    quota:quotaInfo(task) || s.quota_block,task,linkedTasks,controller,controllerPane:controller?.pane};
+}
+
+function sameUiRoute(a,b){
+  return Boolean(a&&b&&Object.keys(a).some(k=>a[k]===b[k]));
+}
+
 function buildProjectControllers(project, workers){
   const snap = getSnap();
-  const views = (snap.controller_views || []).filter(v => v.project_id === project.project_id);
+  const views = (snap.controller_views || []).filter(v => v.project_id === project.project_id && !v.observed);
   const viewByPane = new Map(views.map(v => [v.pane_id, v]));
-  const ids = new Set([...views.map(v => v.pane_id), ...(project.controllers || [])]);
+  const workerPanes=new Set(workers.flatMap(w=>[
+    ...(w.paneId&&(!w.role?.route||!snap.route||sameUiRoute(w.role.route,snap.route))?[w.paneId]:[]),
+    ...(w.sessions || []).filter(s=>!s.route||!snap.route||sameUiRoute(s.route,snap.route)).map(s=>s.pane_id)
+  ]));
+  const ids = new Set([...views.map(v => v.pane_id), ...(project.controllers || [])].filter(id=>!workerPanes.has(id)));
   const pausedSet = new Set(snap.paused_recipients || []);
   const activeTasks = (snap.tasks || []).filter(t => t.project_id === project.project_id && !TERMINAL_STATES.has(t.state));
 
@@ -606,10 +797,8 @@ function buildProjectControllers(project, workers){
     const activeCount = cv?.active_tasks_count ?? ownedTasks.length;
     const blockedCount = cv?.blocked_tasks_count ?? ownedTasks.filter(t => t.state === 'blocked').length;
     const queuedCount = cv?.queued_count ?? queued.length;
-    const hasActiveWork = queuedCount > 0 || activeCount > 0;
-    if (!live && !hasActiveWork) continue;
-
-    const typing = cv?.typing ?? queued.some(q => q.state === 'deferred_user_typing');
+    const status = live ? (cv?.agent_status || info?.agent_status || 'idle') : 'offline';
+    const typing = live && (status === 'idle' || status === 'done') && Boolean(cv?.typing);
     const paused = cv?.paused ?? pausedSet.has(paneId);
     const kind = cv?.kind || info?.kind || 'agent';
     const managed = cv?.managed ?? Boolean(managedEntry);
@@ -622,19 +811,20 @@ function buildProjectControllers(project, workers){
 
     out.push({
       nodeId: 'ctrl:' + project.project_id + ':' + paneId,
-      paneId, projectId: project.project_id,
+      paneId, projectId: project.project_id,coordinate:{...info,...cv,pane_id:paneId},
       live, observed: Boolean(cv?.observed), overriddenProject: Boolean(cv?.overridden_project),
-      name, kind,
+      name, kind, quota:cv?.quota_block || managedEntry?.quota_block,
       model: cv?.model || managedEntry?.model || '',
+      contextPct:cv?.context_pct??managedEntry?.context_pct,
       effort: cv?.effort || managedEntry?.effort || '',
       cwd: cv?.cwd || info?.cwd || project.root || '',
       location: cv?.location_label || (info ? paneLoc(info) : ''),
-      status: live ? (cv?.agent_status || info?.agent_status || 'idle') : 'offline',
+      status,
       managed, perm, nativePerm, workspaceMode, nativeWorkspaceMode, permMode,
       pendingRestart: cv?.pending_restart || managedEntry?.pending_restart || null,
       restarting: Boolean(cv?.restarting || managedEntry?.restarting),
       lastRestartError: cv?.last_restart_error || managedEntry?.last_restart_error || null,
-      typing, paused, queuedCount,
+      typing, paused, queuedCount, waitingReason: cv?.waiting_reason || queued[0]?.waiting_reason,
       managedRolesCount: ownedRolesCount,
       managedWorkersCount: ownedTempCount,
       activeTasksCount: activeCount,
@@ -653,25 +843,13 @@ const APP_CORE_BOTTOM = String.raw`
 function centerDagView(layout){
   const shell = document.getElementById('dag-shell');
   if (!shell || !layout || !layout.lanes.length) return;
-  const sw = Math.max(280, shell.clientWidth || 1440);
-  const sh = Math.max(280, shell.clientHeight || 620);
-  const pad = sw < 640 ? 14 : 32;
-  const minScale = sw < 640 ? 0.30 : 0.45;
-  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-  for (const l of layout.lanes){
-    minX = Math.min(minX, l.x);
-    minY = Math.min(minY, l.y);
-    maxX = Math.max(maxX, l.x + l.w);
-    maxY = Math.max(maxY, l.y + l.h);
-  }
-  const cw = Math.max(1, maxX - minX);
-  const ch = Math.max(1, maxY - minY);
-  const s = Math.min(1.04, Math.max(minScale, Math.min((sw - pad * 2) / cw, (sh - pad * 2) / ch)));
-  state.dag.scale = s;
-  const rawTx = Math.round((sw - cw * s) / 2 - minX * s);
-  const rawTy = Math.round((sh - ch * s) / 2 - minY * s);
-  state.dag.tx = cw * s <= sw - pad ? rawTx : Math.round(pad / 2 - minX * s);
-  state.dag.ty = ch * s <= sh - pad ? rawTy : Math.round(pad / 2 - minY * s);
+  const sw=Math.max(280,shell.clientWidth || 1440);
+  const pad=sw<640?14:24;
+  const lane=layout.lanes[0];
+  const s=Math.max(0.68,Math.min(0.92,(sw-2*pad)/lane.w));
+  state.dag.scale=s;
+  state.dag.tx=Math.round(Math.max(pad,(sw-lane.w*s)/2)-lane.x*s);
+  state.dag.ty=Math.round(pad-lane.y*s);
   const stage = document.getElementById('dag-stage');
   if (stage) stage.style.transform = 'translate(' + state.dag.tx + 'px,' + state.dag.ty + 'px) scale(' + state.dag.scale + ')';
   const zv = document.getElementById('dag-zoom-val');
@@ -698,13 +876,23 @@ window.addEventListener('resize', () => {
 });
 
 function render(){
+  const focused=focusKey(document.activeElement);
   renderTopbar();
   renderFocus();
   renderToolbar();
   const view = document.getElementById('view');
+  view.setAttribute('aria-labelledby','main-tab-'+state.tab);
   if (state.tab === 'work'){
     view.innerHTML = state.workMode === 'dag' ? renderDagView() : renderCardsView();
     if (state.workMode === 'dag'){
+      // Reserve space for wrapped labels and model details before binding drag interactions.
+      const planned=new Map(state.lastLayout.nodes.map(n=>[n.id,n.h]));
+      const measured=new Map();
+      for (const el of view.querySelectorAll('.dag-node[data-node-id]')){
+        if (el.offsetHeight>(planned.get(el.dataset.nodeId) || 0))
+          measured.set(el.dataset.nodeId,el.offsetHeight);
+      }
+      if (measured.size) view.innerHTML=renderDagView(measured);
       if (!state.dag.fitted){
         const layout = state.lastLayout || computeDagLayout();
         if (layout.lanes.length){
@@ -720,17 +908,74 @@ function render(){
     view.innerHTML = renderAuditView();
   }
   renderDrawer();
+  enhanceControls();
+  if (document.activeElement===document.body) focusByKey(focused);
+  refreshHistory();
 }
 
+setInterval(()=>{
+  if (document.hidden) return;
+  for (const el of document.querySelectorAll('[data-quota-reset]'))
+    el.textContent=quotaReset({reset_at:el.dataset.quotaReset});
+  for (const el of document.querySelectorAll('[data-task-started]'))
+    el.textContent=fmtElapsed(Number(el.dataset.taskStarted));
+},1000);
+
+document.addEventListener('focusin',ev=>{
+  if (!ev.target.matches('.dag-node,.dag-pool-head')) return;
+  const shell=document.getElementById('dag-shell'),stage=document.getElementById('dag-stage');
+  if (!shell||!stage) return;
+  const outer=shell.getBoundingClientRect(),card=ev.target.getBoundingClientRect();
+  const delta=(start,end,low,high)=>start<low+16?low+16-start:end>high-16?high-16-end:0;
+  state.dag.tx+=delta(card.left,card.right,outer.left,outer.right);
+  state.dag.ty+=delta(card.top,card.bottom,outer.top,outer.bottom);
+  stage.style.transform='translate('+state.dag.tx+'px,'+state.dag.ty+'px) scale('+state.dag.scale+')';
+});
+
 document.addEventListener('keydown', ev => {
-  if (ev.key !== 'Escape') return;
-  const ctxRoot = document.getElementById('ctx-root');
-  if (ctxRoot && ctxRoot.innerHTML){ ctxRoot.innerHTML = ''; return; }
-  const modalRoot = document.getElementById('modal-root');
-  if (modalRoot && modalRoot.innerHTML){ closeModal(); return; }
-  if (state.projMenuOpen){ state.projMenuOpen = false; renderTopbar(); return; }
-  if (state.drawer){ state.drawer = null; render(); return; }
-  if (state.dag.expanded){ state.dag.expanded = false; state.dag.fitted = false; render(); }
+  if (ev.key==='Tab'){
+    const overlay=document.querySelector('#modal-root .modal') || (state.drawer&&document.getElementById('drawer'));
+    if (overlay){
+      const controls=[...overlay.querySelectorAll('button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex="0"]')]
+        .filter(el=>el.tabIndex>=0&&el.getClientRects().length);
+      const first=controls[0],last=controls.at(-1);
+      if (first&&(!overlay.contains(document.activeElement)||ev.shiftKey&&document.activeElement===first||!ev.shiftKey&&document.activeElement===last)){
+        ev.preventDefault();
+        (ev.shiftKey?last:first).focus();
+      }
+    }
+  }
+  const tab=ev.target.closest('[role="tab"]');
+  if (tab && ['ArrowLeft','ArrowRight','Home','End'].includes(ev.key)){
+    ev.preventDefault();
+    const tabs=[...tab.closest('[role="tablist"]').querySelectorAll('[role="tab"]')],i=tabs.indexOf(tab);
+    const next=tabs[ev.key==='Home'?0:ev.key==='End'?tabs.length-1:(i+tabs.length+(ev.key==='ArrowLeft'?-1:1))%tabs.length];
+    next.click();
+    document.getElementById(next.id)?.focus();
+    return;
+  }
+  const menu=ev.target.closest('[role="menuitem"]');
+  if ((menu||ev.target.id==='proj-btn')&&['ArrowDown','ArrowUp','Home','End'].includes(ev.key)){
+    ev.preventDefault();
+    if (!state.projMenuOpen){state.projMenuOpen=true;renderTopbar();}
+    const items=[...document.querySelectorAll('#proj-menu [role="menuitem"]')],i=items.indexOf(menu);
+    const next=ev.key==='Home'||i<0&&ev.key==='ArrowDown'?0:ev.key==='End'||i<0?items.length-1:
+      (i+items.length+(ev.key==='ArrowUp'?-1:1))%items.length;
+    items[next]?.focus();
+    return;
+  }
+  if ((ev.key==='Enter'||ev.key===' ')&&ev.target.matches('[role="button"]:not(button)')){
+    ev.preventDefault();
+    if (!ev.repeat){if(ev.target.dataset.nodeKind)openDagNode(ev.target);else ev.target.click();}
+    return;
+  }
+  if (ev.key!=='Escape') return;
+  const ctxRoot=document.getElementById('ctx-root');
+  if (ctxRoot.innerHTML){ctxRoot.innerHTML='';return;}
+  if (document.querySelector('#modal-root .modal')){closeModal();return;}
+  if (state.projMenuOpen){state.projMenuOpen=false;renderTopbar();document.getElementById('proj-btn').focus();return;}
+  if (state.drawer){closeDrawer();return;}
+  if (state.dag.expanded){state.dag.expanded=false;state.dag.fitted=false;render();}
 });
 
 document.addEventListener('click', async ev => {
@@ -740,26 +985,41 @@ document.addEventListener('click', async ev => {
 
   const btn = ev.target.closest('[data-action]');
   if (!btn) return;
-  const act = btn.dataset.action, id = btn.dataset.id;
+  const act=btn.dataset.action,id=btn.dataset.id;
+  const busy=mutations.has(act)?busyKey(btn):null;
+  if (btn.disabled || busy&&pendingActions.has(busy)) return;
+  if (busy){pendingActions.add(busy);enhanceControls();}
 
   try {
-    if (act === 'toggleProjMenu'){ state.projMenuOpen = !state.projMenuOpen; renderTopbar(); }
-    else if (act === 'selectProject'){ state.project = id; state.projMenuOpen = false; state.dag.fitted = false; render(); }
+    if (act === 'toggleProjMenu'){ state.projMenuOpen = !state.projMenuOpen; renderTopbar(); if(state.projMenuOpen) document.querySelector('#proj-menu .active')?.focus(); }
+    else if (act === 'selectProject'){ state.project = id; state.projMenuOpen = false; state.dag.fitted = false; render(); document.getElementById('proj-btn').focus(); }
     else if (act === 'toggleTheme'){ applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark', true); renderTopbar(); }
     else if (act === 'toggleFocus'){ state.focusCollapsed = !state.focusCollapsed; state.dag.fitted = false; render(); }
-    else if (act === 'goTab'){ state.tab = id; render(); }
-    else if (act === 'setWorkMode'){ state.workMode = id; state.workModeManual = true; if (id === 'dag') state.dag.fitted = false; render(); }
-    else if (act === 'openWorker'){ state.drawer = { kind: 'worker', nodeId: id, tab: 'overview' }; render(); }
-    else if (act === 'openCtrl'){ state.drawer = { kind: 'ctrl', nodeId: id, tab: 'overview' }; render(); }
-    else if (act === 'openTask'){
-      const w = allVisibleWorkers().find(x => x.task?.task === id);
-      if (w){ state.drawer = { kind: 'worker', nodeId: w.nodeId, tab: 'overview' }; render(); }
+    else if (act === 'toggleObserved'){
+      if (state.observedOpen.has(id)) state.observedOpen.delete(id); else state.observedOpen.add(id);
+      render();
+      document.querySelector('[data-action="toggleObserved"][data-id="'+CSS.escape(id)+'"]')?.focus({preventScroll:true});
     }
-    else if (act === 'closeDrawer'){ state.drawer = null; render(); }
+    else if (act === 'goTab'){ state.tab=id;render();document.getElementById('main-tab-'+id)?.focus(); }
+    else if (act === 'retryHistory'){
+      state.history.delete(btn.dataset.url);
+      render();
+    }
+    else if (act === 'setWorkMode'){ state.workMode = id; state.workModeManual = true; if (id === 'dag') state.dag.fitted = false; render(); }
+    else if (act === 'openWorker'){ showDrawer({kind:'worker',nodeId:id,slot:btn.dataset.slot?Number(btn.dataset.slot):undefined},btn); }
+    else if (act === 'openCtrl'){ showDrawer({kind:'ctrl',nodeId:id},btn); }
+    else if (act === 'openTask'){
+      const w=allVisibleWorkers().find(x=>x.task?.task===id||x.linkedTasks?.some(t=>t.task===id));
+      const slot=w?.sessions?.find(s=>s.active_task===id);
+      if(w)showDrawer({kind:'worker',nodeId:w.nodeId,slot:slot?.slot},btn);
+    }
+    else if (act === 'closeDrawer'){ closeDrawer(); }
     else if (act === 'drawerTab'){
       if (state.drawer){
         state.drawer.tab = btn.dataset.tab;
         renderDrawer();
+        document.getElementById('drawer-tab-'+btn.dataset.tab)?.focus();
+        refreshHistory();
         if (btn.dataset.tab === 'mail') refreshOpenDrawerFiles();
       }
     }
@@ -777,10 +1037,19 @@ document.addEventListener('click', async ev => {
       renderDrawer();
       toast('信箱内容已刷新');
     }
-    else if (act === 'focusPane'){ await apiAction('focus_pane', btn.dataset.pane, {}); toast('已切换 Herdr 焦点至目标窗格'); }
+    else if (act === 'focusPane'){ await apiAction('focus_pane', btn.dataset.pane, {}); toast('已定位窗格'); }
     else if (act === 'copyText'){
-      if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(btn.dataset.text || '');
-      toast('已复制编号：' + (btn.dataset.text || ''));
+      const value=btn.dataset.text || '';
+      let copied=false;
+      if(navigator.clipboard?.writeText)try{await navigator.clipboard.writeText(value);copied=true;}catch{}
+      if(!copied){
+        const scratch=document.createElement('textarea');
+        scratch.value=value;scratch.className='copy-scratch';scratch.setAttribute('readonly','');
+        document.body.append(scratch);scratch.select();
+        try{if(!document.execCommand('copy'))throw new Error('无法复制，请手动选取编号');}
+        finally{scratch.remove();btn.focus({preventScroll:true});}
+      }
+      toast('已复制编号 '+value);
     }
     else if (act === 'approveTask'){ await apiAction('terminal_control', id, { keys: ['enter'] }); toast('已发送 Enter 放行 ' + id); }
     else if (act === 'denyTask'){ await apiAction('terminal_control', id, { keys: ['esc'] }); toast('已发送 Esc 拒绝 ' + id); }
@@ -809,7 +1078,7 @@ document.addEventListener('click', async ev => {
       const pm = permModeMeta(pKind, permVal, pNative, undefined, wsMode, nativeWs);
       const wantAuto = Boolean(state.autoRestartPerm && !isHeadless && pm.needsRestart);
       const res = await apiAction('set_perm', pTarget, { perm: permVal, ...(wsMode ? { workspace_mode: wsMode } : {}), ...(wantAuto ? { auto_restart: true } : {}) });
-      if (wantAuto && res?.scheduled_restart) toast('已记录目标权限 (' + permVal + ')，已预约空闲后自动重启');
+      if (wantAuto && res?.scheduled_restart) toast('已记录目标权限 (' + permVal + ')，已预约重启');
       else if (wantAuto) toast('正在自动保留上下文重启以应用原生权限 (' + permVal + ')...');
       else toast(pm.mode === 'proxy' ? ('已启用代理放行 (' + permVal + ')；原生参数需重启生效') : pm.mode === 'restart_required' ? ('已记录目标权限 (' + permVal + ')，请点击重启或预约空闲自动重启') : ('权限已切换为 ' + permVal + (wsMode ? ' (' + wsMode + ')' : '')));
     }
@@ -819,7 +1088,7 @@ document.addEventListener('click', async ev => {
       const pm = permModeMeta(pKind, 'auto-workspace', pNative, undefined, wsMode, nativeWs);
       const wantAuto = Boolean(state.autoRestartPerm && !isHeadless && pm.needsRestart);
       const res = await apiAction('set_perm', pTarget, { perm: 'auto-workspace', workspace_mode: wsMode, ...(wantAuto ? { auto_restart: true } : {}) });
-      if (wantAuto && res?.scheduled_restart) toast('已设定工作区底座 ' + wsMode + '，已预约空闲后自动重启');
+      if (wantAuto && res?.scheduled_restart) toast('已设定工作区底座 ' + wsMode + '，已预约重启');
       else if (wantAuto) toast('正在自动重启以应用工作区原生底座 ' + wsMode + '...');
       else toast(pm.mode === 'native' ? ('工作区原生底座已对齐：' + wsMode) : ('已设定工作区原生底座为 ' + wsMode + '（重启后生效）'));
     }
@@ -837,7 +1106,7 @@ document.addEventListener('click', async ev => {
     else if (act === 'scheduleAutoRestart'){
       const paneId = btn.dataset.pane, permVal = btn.dataset.perm, pKind = btn.dataset.kind || '', wsMode = btn.dataset.wsMode || undefined;
       const res = await apiAction('switch', paneId, { perm: permVal, ...(wsMode && permVal === 'auto-workspace' ? { workspace_mode: wsMode } : {}), restart: true, auto_restart: true, allow_last: true, ...(pKind === 'agy' ? { attended: true } : {}) });
-      toast(res?.scheduled_restart ? ('已预约空闲后自动重启 → ' + permVal) : ('已保留上下文重启并原生生效：' + permVal));
+      toast(res?.scheduled_restart ? ('已预约重启 → ' + permVal) : ('已保留上下文重启并原生生效：' + permVal));
     }
     else if (act === 'cancelRestart'){
       await apiAction('cancel_restart', btn.dataset.pane, {});
@@ -858,29 +1127,47 @@ document.addEventListener('click', async ev => {
         else throw e;
       }
     }
-    else if (act === 'finishTask'){ await apiAction('finish', id, { ok: true }); toast('任务 ' + id + ' 已验收结单'); }
+    else if (act === 'finishTask'){
+      const result=await apiAction('finish',id,{ok:true});
+      const count=result?.active_children?.length || 0;
+      toast('任务 '+id+' 已验收结单'+(count?'，仍有 '+count+' 个活跃子任务':''));
+    }
     else if (act === 'cancelTask'){ await apiAction('cancel', id, {}); toast('已取消任务 ' + id); }
-    else if (act === 'unbindRole'){ await apiAction('role_unbind', btn.dataset.role, { project: btn.dataset.proj }); toast('已解绑角色 ' + btn.dataset.role); }
+    else if (act === 'unbindRole'){
+      await apiAction('role_unbind',btn.dataset.role,{project:btn.dataset.proj,pane:btn.dataset.pane});
+      toast(btn.dataset.pane?'已解绑槽位 '+btn.dataset.pane:'已解绑角色 '+btn.dataset.role);
+    }
+    else if (act === 'openResetPane'){ openResetModal(btn); }
+    else if (act === 'compactPane' || act === 'resetPane'){
+      const {pane,proj,kind,machine,session}=btn.dataset;
+      btn.disabled=true;
+      try{
+        const action=act==='compactPane'?'compact':'reset';
+        const result=await apiAction(action,pane,{project:proj,machine,session,...(action==='reset'&&kind==='agy'?{attended:true}:{})});
+        if (action==='reset') closeModal();
+        toast(result?.confirmed===false||result?.compacted===false?'维护结果尚未确认':action==='compact'?'上下文已压缩':'已启动新会话');
+      }finally{btn.disabled=false;}
+    }
     else if (act === 'removeRole'){ await apiAction('role_remove', btn.dataset.role, { project: btn.dataset.proj }); state.drawer = null; toast('已移除角色 ' + btn.dataset.role); }
-    else if (act === 'pushQueue'){ await apiAction('queue_deliver_now', undefined, { event_id: id }); toast('已立即强推回执'); }
-    else if (act === 'consumeQueue'){ await apiAction('queue_consume', undefined, { event_id: id }); toast('已标记仅阅消费'); }
-    else if (act === 'dropQueue'){ await apiAction('queue_drop', undefined, { event_id: id }); toast('已丢弃该回执'); }
+    else if (act === 'pushQueue'){ await apiAction('queue_deliver_now', undefined, { event_id: id }); toast('已强推'); }
+    else if (act === 'consumeQueue'){ await apiAction('queue_consume', undefined, { event_id: id }); toast('已阅'); }
+    else if (act === 'dropQueue'){ await apiAction('queue_drop', undefined, { event_id: id }); toast('已丢弃'); }
     else if (act === 'cancelRetry'){ await apiAction('cancel_retry', id, {}); toast('已取消重试计划'); }
-    else if (act === 'pauseRecipient'){ await apiAction('queue_pause', btn.dataset.pane, {}); toast('已暂停自动投递'); }
-    else if (act === 'resumeRecipient'){ await apiAction('queue_resume', btn.dataset.pane, {}); toast('已恢复自动投递'); }
+    else if (act === 'pauseRecipient'){ await apiAction('queue_pause', btn.dataset.pane, {}); toast('已暂停'); }
+    else if (act === 'resumeRecipient'){ await apiAction('queue_resume', btn.dataset.pane, {}); toast('已恢复投递'); }
     else if (act === 'flushPane'){ await apiAction('flush', btn.dataset.pane, {}); toast('已消费候投队列'); }
-    else if (act === 'adoptPane'){ await apiAction('adopt', btn.dataset.pane, { ...(btn.dataset.kind === 'agy' ? { attended: true } : {}) }); toast('已接入受管工位（可派发任务与调整权限）'); }
+    else if (act === 'adoptPane'){ await apiAction('adopt', btn.dataset.pane, { ...(btn.dataset.kind === 'agy' ? { attended: true } : {}) }); toast('已纳管'); }
     else if (act === 'adoptAsController'){
       const pKind = btn.dataset.kind || findPaneMeta(btn.dataset.pane)?.kind || '';
-      await apiAction('adopt', btn.dataset.pane, { as_controller: true, ...(pKind === 'agy' ? { attended: true } : {}) });
-      toast('已接入管控并保留在主控位（可调整权限与原生重启）');
+      await apiAction('adopt', btn.dataset.pane, { as_controller: true, ...(btn.dataset.proj?{project:btn.dataset.proj}:{}), ...(pKind === 'agy' ? { attended: true } : {}) });
+      toast('已设为主控');
     }
     else if (act === 'convertToWorker'){
       const paneId = btn.dataset.pane, pKind = btn.dataset.kind || findPaneMeta(paneId)?.kind || '';
       await apiAction('adopt', paneId, { as_controller: false, ...(pKind === 'agy' ? { attended: true } : {}) });
       state.drawer = { kind: 'worker', nodeId: 'pane:' + paneId, tab: 'overview' };
       render();
-      toast('已转为临时受管工位（移至右侧执行列）');
+      toast('已转为工位');
     }
     else if (act === 'openProjectModal'){ openProjectModal(btn.dataset.pane, btn.dataset.proj, btn.dataset.cwd); }
     else if (act === 'confirmAssignProject'){
@@ -916,8 +1203,12 @@ document.addEventListener('click', async ev => {
       closeModal(); state.drawer = null; state.dag.fitted = false;
       toast('已持久化项目配置：' + (res?.project?.project_id || projId) + '（.chflow/project.yaml）');
     }
-    else if (act === 'releasePane'){ await apiAction('release_pane', btn.dataset.pane, {}); state.drawer = null; toast('已移出管控，会话退回「仅观测」主控态（终端保持运行）'); }
+    else if (act === 'releasePane'){ await apiAction('release_pane', btn.dataset.pane, {}); state.drawer = null; toast('已移出管控'); }
     else if (act === 'openBindPane'){ openBindPaneModal(btn.dataset.pane, btn.dataset.proj); }
+    else if (act === 'bindMatchedPane'){
+      await apiAction('role_bind',btn.dataset.role,{project:btn.dataset.proj,pane:btn.dataset.pane,...(btn.dataset.kind==='agy'?{attended:true}:{})});
+      toast('已绑定至角色 '+btn.dataset.role);
+    }
     else if (act === 'confirmBindPane'){
       const raw = document.getElementById('bp-role')?.value || '';
       if (!raw) return;
@@ -939,22 +1230,27 @@ document.addEventListener('click', async ev => {
       if (BOOT.mode === 'preview'){ state.daemonStopped = false; state.stopReason = null; toast('已恢复预览'); render(); }
       else { toast('正在尝试重新连接...'); void connectLive(); }
     }
-    else if (act === 'openSwap'){ openSwapModal(btn.dataset.role, btn.dataset.proj); }
+    else if (act === 'openSwap'){ openSwapModal(btn.dataset.role,btn.dataset.proj,btn.dataset.add==='1'); }
     else if (act === 'confirmSwap'){
-      const mode = document.getElementById('sw-mode').value;
-      const opts = { project: btn.dataset.proj, kind: document.getElementById('sw-kind').value };
-      const closeOldEl = document.getElementById('sw-close-old');
-      if (mode !== 'headless' && closeOldEl?.checked) opts.close_old = true;
-      const m = document.getElementById('sw-model').value.trim();
-      if (m) opts.model = m;
-      if (mode === 'headless') opts.headless = true;
-      else if (mode === 'pane'){
-        opts.pane = document.getElementById('sw-pane').value;
-        if (opts.kind === 'agy' || findPaneMeta(opts.pane)?.kind === 'agy') opts.attended = true;
-      }
-      else { opts.spawn = true; if (opts.kind === 'agy') opts.attended = true; }
-      await apiAction('role_bind', btn.dataset.role, opts);
-      closeModal(); toast('角色 ' + btn.dataset.role + ' 热替换完成');
+      const role=btn.dataset.role,project=btn.dataset.proj;
+      const r=(getSnap().roles || []).find(x=>x.role===role&&x.project_id===project);
+      const mode=document.getElementById('sw-mode').value;
+      const kind=document.getElementById('sw-kind').value;
+      const model=document.getElementById('sw-model').value.trim();
+      const pane=mode==='pane'?document.getElementById('sw-pane')?.value:undefined;
+      const replace=document.getElementById('sw-slot')?.value;
+      const add=btn.dataset.add==='1';
+      const start=mode==='spawn'&&btn.dataset.start==='1';
+      if (document.getElementById('sw-slot')&&!replace){toast('当前没有可以替换的槽位',true);return;}
+      if (mode==='pane'&&!pane){toast('请选择在线窗格',true);return;}
+      const place=start?document.getElementById('sw-place')?.value:undefined;
+      const opts={project,...(kind?{kind}:{}),...(model?{model}:{}),...(add?{add:true}:{}),...(replace?{replace}:{}),
+        ...(pane?{pane}:{}),...(place?{place}:{}),...(mode==='headless'?{headless:true}:{}),
+        ...(mode==='spawn'&&!start?{spawn:true}:{}),
+        ...(mode!=='headless'&&document.getElementById('sw-close-old')?.checked?{close_old:true}:{})};
+      if ((pane?findPaneMeta(pane)?.kind:kind || r?.default_kind)==='agy') opts.attended=true;
+      await apiAction(start?'role_start':'role_bind',role,opts);
+      closeModal();toast(add?'已加槽':start?'已启动':'已换绑');
     }
     else if (act === 'openNewRole'){ openNewRoleModal(); }
     else if (act === 'fillGlobalTemplate'){
@@ -963,7 +1259,8 @@ document.addEventListener('click', async ev => {
         const setVal = (id, v) => { const el = document.getElementById(id); if (el && v !== undefined) el.value = v; };
         setVal('nr-name', g.role); setVal('nr-desc', g.description || '');
         setVal('nr-kind', g.default_kind || 'codex'); setVal('nr-perm', g.default_perm || 'auto-workspace');
-        setVal('nr-model', g.default_model || '');
+        setVal('nr-model',g.default_model || '');setVal('nr-slots',g.max_sessions ?? 1);setVal('nr-retries',g.max_retries ?? '');
+        setVal('nr-attended',g.attended===true?'attended':g.attended===false?'unattended':'');
         const wt = document.getElementById('nr-wt'); if (wt) wt.checked = !!g.worktree;
       }
     }
@@ -978,6 +1275,12 @@ document.addEventListener('click', async ev => {
       const model = document.getElementById('nr-model').value.trim();
       if (desc) opts.desc = desc;
       if (model) opts.model = model;
+      const slots=document.getElementById('nr-slots'),retries=document.getElementById('nr-retries');
+      if (!slots.validity.valid || !retries.validity.valid){toast('槽位上限须为 1–16，最大重试次数须为 0–100',true);return;}
+      if (slots.value) opts.max_sessions=Number(slots.value);
+      if (retries.value) opts.max_retries=Number(retries.value);
+      const policy=document.getElementById('nr-attended').value;
+      if (policy) opts[policy]=true;
       if (document.getElementById('nr-wt').checked) opts.worktree = true;
       await apiAction('role_set', name, opts);
       closeModal(); toast(isGlobal ? ('已保存全局角色模板 ' + name) : ('已创建项目角色 ' + name));
@@ -1012,7 +1315,9 @@ document.addEventListener('click', async ev => {
     }
     else if (act === 'dagReset'){ state.dag = { tx: 24, ty: 14, scale: 0.85, offsets: {}, laneOffsets: {}, laneSizes: {}, fitted: false, expanded: state.dag.expanded }; try { localStorage.removeItem(DAG_STORAGE_KEY); } catch {} render(); }
   } catch (e){
-    toast(e?.message || '操作失败', true);
+    toast(e?.message || '操作失败',true);
+  } finally {
+    if (busy){pendingActions.delete(busy);enhanceControls();}
   }
 });
 
@@ -1126,22 +1431,22 @@ ${SVG_SPRITE}
     <div class="brand">
       <div class="logo"><svg class="ic lg"><use href="#i-logo"/></svg></div>
       <span class="brand-name">chflow</span>
-      <span class="brand-sub">多 Agent 协同控制台</span>
+      <span class="brand-sub">协同控制台</span>
     </div>
     <div class="proj-wrap">
-      <button class="btn" id="proj-btn" data-action="toggleProjMenu">
+      <button class="btn" id="proj-btn" data-action="toggleProjMenu" aria-haspopup="menu" aria-expanded="false" aria-controls="proj-menu">
         <svg class="ic"><use href="#i-grid"/></svg><span id="proj-label">全部项目</span><svg class="ic sm"><use href="#i-chevron-down"/></svg>
       </button>
-      <div class="menu-pop" id="proj-menu" style="display:none"></div>
+      <div class="menu-pop" id="proj-menu" role="menu" aria-label="项目" style="display:none"></div>
     </div>
     <div class="spacer"></div>
     <div class="top-actions">
       <button class="btn" data-action="openNewRole"><svg class="ic"><use href="#i-user-plus"/></svg><span>新建角色</span></button>
-      <button class="btn primary" data-action="openDispatch"><svg class="ic"><use href="#i-send"/></svg><span>派发任务</span></button>
+      <button class="btn primary" data-action="openDispatch"><svg class="ic"><use href="#i-send"/></svg><span>派发</span></button>
     </div>
     <div class="vsep"></div>
     <div class="top-status">
-      <button class="btn icon ghost" id="theme-btn" data-action="toggleTheme" title="切换浅色 / 深色"></button>
+      <button class="btn icon ghost" id="theme-btn" data-action="toggleTheme" title="切换主题" aria-label="切换主题"></button>
       <div class="daemon" id="daemon"></div>
     </div>
   </div>
@@ -1150,16 +1455,16 @@ ${SVG_SPRITE}
   <div id="offbanner"></div>
   <div id="focus"></div>
   <div class="toolbar-row" id="toolbar-row">
-    <nav class="tabs" id="tabs"></nav>
+    <nav class="tabs" id="tabs" role="tablist" aria-label="控制台视图"></nav>
     <div class="toolbar-right" id="toolbar-right"></div>
   </div>
-  <section id="view"></section>
+  <section id="view" role="tabpanel" tabindex="0" aria-labelledby="main-tab-work"></section>
 </main>
 <div class="scrim" id="scrim" data-action="closeDrawer"></div>
-<aside class="drawer" id="drawer"></aside>
+<aside class="drawer" id="drawer" role="dialog" aria-modal="true" aria-label="会话详情" inert></aside>
 <div id="modal-root"></div>
 <div id="ctx-root"></div>
-<div class="toasts" id="toasts"></div>
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
 <script>
 window.__CHFLOW_BOOT__ = ${safeBoot};
 ${APP_JS}

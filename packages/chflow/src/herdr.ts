@@ -68,7 +68,14 @@ export function checkedAgent(value:any):Agent {
   return value;
 }
 export async function get(r:Route,target:string) {return checkedAgent((await herdr(r,['agent','get',target])).agent);}
-export async function screen(r:Route,pane:string,lines:number) {return raw(r,['agent','read',pane,'--source','visible','--lines',String(lines)],15000);}
+export async function screen(r:Route,pane:string,lines:number,source:'visible'|'recent'|'recent-unwrapped'|'detection'='visible') {
+  return raw(r,['agent','read',pane,'--source',source,'--lines',String(lines)],15000);
+}
+export async function renameAgent(r:Route,target:string,name:string|null):Promise<boolean> {
+  const args=name===null?['agent','rename',target,'--clear']:['agent','rename',target,name];
+  try{await herdr(r,args,{mutate:true,allowEmpty:true,timeout:5000});return true;}
+  catch{return false;}
+}
 export async function inputPosition(r:Route,pane:string,terminal:string) {
   const {pane:p}=await herdr(r,['pane','get',pane]);
   if(p?.pane_id!==pane||p.terminal_id!==terminal||typeof p.focused!=='boolean'||!Number.isSafeInteger(p.revision))

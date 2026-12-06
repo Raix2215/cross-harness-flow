@@ -50,6 +50,7 @@ export async function headless(t:Task,prompt:string,signal:AbortSignal,started:(
   if(child.pid) started(child.pid);
   const session=t.session;
   let savedSession=session, output='', err='', stdout='', status='', evidence=false, cap=false;
+  let currentTurn='', finalOutput='';
   let settled=false, reachedTimeout=false, question:string|undefined, stop:Promise<void>|undefined;
   const terminate=()=>stop??=(child.pid?stopGroup(child.pid):Promise.resolve());
   const timer=setTimeout(()=>{reachedTimeout=true;void terminate();},(t.timeout??300)*1000);
@@ -75,7 +76,7 @@ export async function headless(t:Task,prompt:string,signal:AbortSignal,started:(
         return;
       }
       if(e.type==='session'&&typeof e.path==='string') savedSession={kind:'path',value:e.path};
-      if(e.type==='response'&&e.id==='flow-prompt'&&e.success===false){ status=String(e.error??'error');settled=true;void terminate(); }
+      if(e.type==='response'&&e.id==='flow-prompt'&&e.success===false){ status=String(e.error??'').trim()||'error';settled=true;void terminate(); }
       if(e.type==='response'&&e.id==='flow-prompt'&&e.success===true&&e.data?.disposition==='handled'){evidence=true;settled=true;void terminate();}
       if(e.type==='extension_ui_request'&&typeof e.id==='string'){
         if(rpc&&child.stdin.writable) child.stdin.write(JSON.stringify({type:'extension_ui_response',id:e.id,cancelled:true})+'\n');
@@ -84,15 +85,21 @@ export async function headless(t:Task,prompt:string,signal:AbortSignal,started:(
           settled=true;void terminate();
         }
       }
-      if(e.type==='message_update'&&e.assistantMessageEvent?.type==='text_delta') capture(String(e.assistantMessageEvent.delta??''));
+      if(e.type==='message_update'&&e.assistantMessageEvent?.type==='text_delta')
+        currentTurn+=String(e.assistantMessageEvent.delta??'').slice(0,limit-currentTurn.length);
       if(e.type==='message_end'&&e.message?.role==='assistant'){
-        const text=content(e.message.content); if(text) output=text.slice(0,limit);
+        const text=content(e.message.content)||currentTurn;
+        currentTurn='';
         const reason=e.message.stopReason;
-        if(reason==='error'||reason==='aborted') status=String(e.message.errorMessage??reason);
-        else if(!rpc && reason&&!['toolUse','tool_use'].includes(reason)) evidence=true;
+        if(reason==='error'||reason==='aborted') status=String(e.message.errorMessage??'').trim()||reason;
+        else if(reason!=='toolUse'&&reason!=='tool_use'){
+          if(text.trim())finalOutput=text.slice(0,limit);
+          if(!rpc&&reason)evidence=true;
+        }
       }
       if(e.type==='agent_settled'){
-        if(e.aborted) status='aborted';
+        if(e.aborted) status||='aborted';
+        if(!status&&!finalOutput&&currentTurn.trim())finalOutput=currentTurn;
         evidence=true;
         if(rpc){settled=true;void terminate();}
       }
@@ -110,10 +117,13 @@ export async function headless(t:Task,prompt:string,signal:AbortSignal,started:(
     const rc=await wait;
     clearTimeout(timer);
     await terminate();
-    if(signal.aborted) return {ok:false,reason:'interrupted',output};
+    const diagnostic=(...details:string[])=>[
+      ...details,(kind==='pi'?currentTurn||finalOutput:output||stdout).trim().slice(0,1024),
+    ].filter(Boolean).join('\n').slice(0,65536);
+    if(signal.aborted) return {ok:false,reason:'interrupted',output:'',diagnostic:diagnostic(err),session:savedSession};
     if(rc.error) throw new FlowError('cli_missing','Could not launch the selected Harness.');
-    if(reachedTimeout) return {ok:false,reason:'timeout',output,diagnostic:err,session:savedSession};
-    if(question!==undefined) return {ok:false,reason:'question_blocked',output,diagnostic:question,session:savedSession};
+    if(reachedTimeout) return {ok:false,reason:'timeout',output:'',diagnostic:diagnostic(err),session:savedSession};
+    if(question!==undefined) return {ok:false,reason:'question_blocked',output:'',diagnostic:question,session:savedSession};
     if(kind==='claude'){
       const e=json(stdout.trim());
       if(e && (e.type==='result'||typeof e.result==='string')){
@@ -122,8 +132,9 @@ export async function headless(t:Task,prompt:string,signal:AbortSignal,started:(
         if(e.is_error) status=output||e.subtype||'error';
       }
     }
-    if(!cap&&evidence&&!status&&(rc.code===0||(rpc&&settled))) return {ok:true,reason:'completed',output:output.trim(),session:savedSession};
-    return {ok:false,reason:classify([status,err].join('\n'),rc.signal?'interrupted':'invalid_output'),output,diagnostic:[status,err].filter(Boolean).join('\n').slice(0,65536),session:savedSession};
+    if(!cap&&evidence&&!status&&(rc.code===0||(rpc&&settled)))
+      return {ok:true,reason:'completed',output:(kind==='pi'?finalOutput||currentTurn:output).trim(),session:savedSession};
+    return {ok:false,reason:classify([status,err].join('\n'),rc.signal?'interrupted':'invalid_output'),output:'',diagnostic:diagnostic(status,err),session:savedSession};
   } finally {
     clearTimeout(timer);signal.removeEventListener('abort',abort);
   }

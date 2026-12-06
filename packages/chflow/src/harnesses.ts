@@ -1,5 +1,8 @@
+import { realpathSync, statSync } from 'node:fs';
+import { basename, isAbsolute } from 'node:path';
+import { cliPath, stateDir } from './ipc.js';
 import { fileText } from './mailbox.js';
-import { clean } from './sensitive.js';
+import { clean, redact } from './sensitive.js';
 import { FlowError, invalid, kinds, perms, str, type Context, type Kind, type Launch, type Opts, type Perm, type Route, type Session, type WorkspaceMode } from './types.js';
 import { same } from './herdr.js';
 const efforts=['off','minimal','low','medium','high','xhigh','max'];
@@ -81,6 +84,20 @@ export function native(l:Launch,extra:string[]=[]):string[]{
   };
   return [...args,...map[kind][perm],...extra];
 }
+export function readonlyCodexMcpArgs():string[]{
+  const enabled=process.env.CHFLOW_CODEX_READONLY_MCP;
+  const entryPath=cliPath();
+  if(enabled==='0'||!entryPath||!isAbsolute(entryPath))return [];
+  let cli:string;
+  try{
+    cli=realpathSync(entryPath);
+    if(!statSync(cli).isFile()||basename(cli)!=='cli.js'&&enabled!=='1')return [];
+  }catch{return [];}
+  const paths=[process.execPath,cli,...(process.env.CHFLOW_STATE_DIR?[stateDir()]:[])];
+  if(paths.some(path=>/\p{Cc}/u.test(path)||redact(path)!==path))return [];
+  const [command,entry,root]=paths.map(path=>JSON.stringify(path));
+  return ['-c',`mcp_servers.chflow_reply={command=${command},args=[${entry},"mcp","--reply-only"]${root?`,env={CHFLOW_STATE_DIR=${root}}`:''}}`];
+}
 type Channel={id:string;harness:Kind;auth_type?:string;status?:string;automation_safe?:boolean;model?:string;provider?:string;effort?:string};
 type Matrix={channels:Channel[];fallback_chain?:string[]};
 const scalar=(value:string)=>value.replace(/[ \t]+#.*$/,'').trim().replace(/^(['"])(.*)\1$/,'$2');
@@ -137,6 +154,8 @@ export function channels(path?:string):Channel[]{
 export function compliance(l:Launch,r:Route,o:Opts,ctx:Context,headless=false, matrix:Channel[]=[]){
   if(o.unattended&&o.attended) return invalid('Choose attended or unattended operation.');
   if(l.kind==='agy'){
+    if(typeof o.fallback==='string'&&o.fallback.trim()||Array.isArray(o.fallback)&&o.fallback.length)
+      throw new FlowError('compliance_blocked','Automated fallbacks are disabled for agy.');
     if(o.bg||o.unattended||headless) throw new FlowError('compliance_blocked','agy requires a supervised interactive pane; background, unattended and headless execution are disabled.');
     const foreground=!!ctx.caller&&same(r,ctx.caller.route)||(!!ctx.tty||ctx.operator===true)&&!('machine' in r);
     if ((!foreground || ['readonly','auto','auto-workspace','yolo'].includes(l.perm))&&!l.attended)

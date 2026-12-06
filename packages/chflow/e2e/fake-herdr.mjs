@@ -229,6 +229,15 @@ function fakeHerdr(workspace, socketPath, promptDelayMs) {
         focuses.push({ ...record, pane: found.pane_id });
         for (const a of agents.values()) a.focused = a.pane_id === found.pane_id;
         return { code: 0, stdout: '' };
+      case 'agent.rename': {
+        if (!found) return errorResult('pane_not_found', `No agent at ${target}`);
+        const clear = params.includes('--clear');
+        const nextName = clear ? undefined : params[1];
+        if (!clear && (!nextName || [...agents.values()].some(a => a.pane_id !== found.pane_id && a.name === nextName)))
+          return errorResult('invalid_args', 'Invalid or duplicate agent name');
+        found.name = nextName;
+        return { code: 0, stdout: '' };
+      }
       case 'workspace.list':
         return ok(id, { workspaces: [...workspaces.values()] });
       case 'tab.list':

@@ -4,7 +4,7 @@
 
 简体中文 · [English](./README.en.md)
 
-[![Version](https://img.shields.io/badge/version-3.6.3-111317.svg)](#安装)
+[![Version](https://img.shields.io/badge/version-3.7.0-111317.svg)](#安装)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.13.0-339933.svg)](#依赖与-herdr-耦合说明)
 [![Herdr](https://img.shields.io/badge/herdr-%3E%3D0.9.5-4b5563.svg)](#依赖与-herdr-耦合说明)
 [![License: MIT](https://img.shields.io/badge/license-MIT-4b5563.svg)](./LICENSE)
@@ -13,7 +13,7 @@
 
 ---
 
-`cross-harness-flow` 是一套**以 [Herdr](https://github.com/herdrdev/herdr) 为核心构建**的本地多 Agent 协同 **通用 Skill 与运行时（`chflow` v3.6.3）**。它依托 Herdr 的多窗格终端控制面，将 **Pi、Codex、Claude Code、Antigravity** 统一到四层协同体系中（意图编排 → 全局/项目角色 → 可热替换会话 → 信箱与控制面），让主控 Agent 能按场景自动建立角色与持久会话、随时热替换底层 Harness/模型，同时通过纯黑白极简实时 Web/CLI 控制台将五档权限治理、窗格定位、多轮历史信箱与全局观测权留给人类。
+`cross-harness-flow` 是一套**以 [Herdr](https://github.com/herdrdev/herdr) 为核心构建**的本地多 Agent 协同 **通用 Skill 与运行时（`chflow` v3.7.0）**。它依托 Herdr 的多窗格终端控制面，将 **Pi、Codex、Claude Code、Antigravity** 统一到四层协同体系中（意图编排 → 全局/项目角色 → 可热替换会话 → 信箱与控制面），让主控 Agent 能按场景自动建立角色与持久会话、随时热替换底层 Harness/模型，同时通过纯黑白极简实时 Web/CLI 控制台将五档权限治理、窗格定位、多轮历史信箱与全局观测权留给人类。
 
 ## 快速上手
 
@@ -52,7 +52,7 @@ chflow finish <task-id> --ok --note "审查与回归全部通过" && chflow prun
 
 ### 随 Daemon 常驻的纯黑白极简多项目控制台（WebUI）
 
-内置控制台随每用户 Daemon 自动启动（默认 `http://127.0.0.1:4317`，端口冲突自动回退）。v3.6 全面升级为**纯黑白极简视觉体系（自适应深/浅色模式与协调低饱和语义态）**与官方分屏矢量商标，提供**全宽零交叉 DAG 派发画布 / 卡片视图双切换**、**信息丰富的多主控卡片与三标签主控抽屉（概览 / 下辖工位 / 活动记录）**、**五档权限矩阵与工作区底层原生基底选择器**、**多轮与历史任务信箱切换及「续写第 N+1 轮」**、一键聚焦 Herdr 窗格与顶栏显式 **「停止服务」** 按钮。
+内置控制台随每用户 Daemon 自动启动（默认 `http://127.0.0.1:4317`，端口冲突自动回退）。v3.7 基于 **Material Design 3 纯黑白极简表面阶梯与 WCAG AA 高对比度标准** 全面重构（自适应深/浅色模式与协调低饱和语义态），提供**动态多跳零交叉 DAG 画布与 1:N 角色池多槽位分组容器**、**双轨可读坐标（`<workspace>:<Tab>:<pane>` + 可复制 Herdr 原生 ID）**、**五档权限矩阵与工作区底层原生基底选择器**、**按需分页任务/队列/审计历史与多轮信箱续写**、一键聚焦 Herdr 窗格与顶栏显式 **「停止服务」** 按钮。
 
 ![chflow WebUI 纯黑白极简多项目角色拓扑与实时控制台](./assets/webui-preview.png)
 
@@ -66,6 +66,9 @@ chflow finish <task-id> --ok --note "审查与回归全部通过" && chflow prun
 
 ## 核心特性
 
+- **AGY / Codex 深度运行时防护与额度治理（v3.7.0）**：AGY 后台子任务（`bg:N`）跨 Daemon 重启持续保活、结算宽限期 + 经身份校验的单次晚到回执修正、严格零自动重试/回退；Codex 区分 TUI 活跃工作与非阻塞等待提示、目录信任弹窗返回明确 `trust_required`（退出码 2）、`readonly` 工位自动挂载仅暴露 `flow_reply` 的 `--reply-only` MCP；AGY/Codex 额度耗尽直接转 `blocked(quota)` 并展示重置倒计时，严格零代按且诊断文件不落原屏；无头 Pi 失败/超时彻底隔离工具调用前导输出。
+- **1:N Role Pool、嵌套委托与 SQLite 维护治理（v3.7.0）**：角色支持 `attended`、`max_retries`、`max_sessions`、`pool_strategy`（`idle-first` / `least-context` / `round-robin`）YAML 持久化、`role start` 一键拉起与 `role bind --add|--replace` / `send --slot|--pane`；嵌套委托自动传递 `parent_task` 与动态 `ancestor_controllers`（支持 `finish/cancel --cascade-cancel` 与 `handoff` 后代同步）；`health`/`status`/`list` 默认当前项目瘦身输出（`audit` 独立按需查询）、支持 `--context` 按需采样上下文占比、零轮次直启/`--fresh` 与受控 `compact`/`reset`（共用按窗格投递锁），以及 WAL 自动 checkpoint 与 `prune --all --dry-run --vacuum`。
+- **双轨窗格坐标、三类清晰拓扑与 M3 多槽 DAG（v3.7.0）**：完整保留 Herdr 原生 `pane_id` 作为底层键与命令目标，同时新增 `<workspace>:<Tab>:<pane>` 可读三段式坐标（`pane_locator`，日志与审计同步保留双格式 `pane_ref`）；零 `kind-<6hex>` 噪声名并同步 `herdr agent rename`；清晰分离真实主控、匹配未绑定角色的窗格（一键重绑 CTA）与底部普通观测窗格托盘；WebUI 按 Material Design 3 与 WCAG AA 重构，支持动态深度分层 DAG（`L0 → L1 → L2+`）、1:N 角色池容器内独立槽位连线与按需分页 `/api/tasks`·`/api/queue`·`/api/audit`。
 - **五档权限模型与可选工作区原生基底（`--workspace-mode`）**：显式区分 `readonly` / `ask` / **`auto`（Harness 原生 Auto，由目标 Harness 自身判断，`chflow` 严格零代按）** / **`auto-workspace`（工作区自动 + `chflow` 弹窗代审，支持按 Harness 选择原生启动基底）** / `yolo`（无过滤透传，仅跳过用户问答与 3 次循环）。命令与路径安全回归各 Harness 原生策略，彻底移除 `chflow` 侧冗余命令黑名单，并通过 `activePromptText()` 精准聚焦当前活跃弹窗区。
 - **严格会话身份边界、手动主控零侵入投影与持久化 `.chflow/project.yaml`（v3.6.3）**：端到端按 `(pane_id, terminal_id, kind, agent_session, launch_cwd)` 校验会话归属，彻底根治会话退出残留幽灵主控、同终端换目录重启被旧 `project_overrides` 误归属及 `auto_guard` 泄露问题；手动开启的终端会话自动作为目录项目主控零侵入展示（退场旧底部外部会话框），支持一键接入管控（保留主控 / 转临时工位 / 绑定角色）、显式切换项目以及通过 WebUI 或 `chflow project init` 持久化 `.chflow/project.yaml`（后续角色增删自动回写，已持久化离线项目隐藏于全部画布、可从顶部菜单随时切入）；同步补齐 `agy` 文件编辑确认框（`Accept this file edit?`）守卫识别与 Herdr 0.9.5 空 stdout 动作命令兼容。
 - **窄屏与移动端 WebUI 完整适配（v3.6.3）**：支持 `1180px` / `860px` / `640px` / `390px` 阶梯响应式布局与安全区适配；窄屏默认进入卡片视图，顶栏自动切为稳态两行网格，抽屉转为底部弹出面板（Bottom Sheet + 2 列权限网格 + 防背景滚动穿透），弹窗自适应单列表单；DAG 画布居中适配并支持单指点击/拖拽/平移与双指捏合缩放。
@@ -121,7 +124,7 @@ cross-harness-flow/
 │   ├── webui-preview-en.png               # 纯黑白极简 Web 控制台预览（英文）
 │   ├── cli-dashboard.png                  # CLI 实时状态看板预览（中文）
 │   └── cli-dashboard-en.png               # CLI 实时状态看板预览（英文）
-├── packages/chflow/                       # chflow v3.6.3 运行时源码与黑盒 E2E 套件
+├── packages/chflow/                       # chflow v3.7.0 运行时源码与黑盒 E2E 套件
 │   ├── LICENSE
 │   ├── README.md
 │   ├── package.json
@@ -155,17 +158,17 @@ npm install -g --prefix "$HOME/.local" .
 ```sh
 cd packages/chflow
 npm ci && npm run build && npm pack
-pnpm add -g --offline ./chflow-3.6.3.tgz
+pnpm add -g --offline ./chflow-3.7.0.tgz
 ```
 
-跨机离线分发只需复制 `chflow-3.6.3.tgz` 到目标机并执行：
+跨机离线分发只需复制 `chflow-3.7.0.tgz` 到目标机并执行：
 
 ```sh
 # Linux / Unix
-npm install --offline -g --prefix "$HOME/.local" ./chflow-3.6.3.tgz
+npm install --offline -g --prefix "$HOME/.local" ./chflow-3.7.0.tgz
 
 # Windows（PowerShell，确保用户级 npm prefix 位于 PATH）
-npm install --offline -g .\chflow-3.6.3.tgz
+npm install --offline -g .\chflow-3.7.0.tgz
 ```
 
 ### 2. 安装 Skill 文档

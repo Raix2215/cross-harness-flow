@@ -7,9 +7,10 @@ import { Engine } from './engine.js';
 import { route } from './herdr.js';
 import { context, MAX_LINE, socketPath, stateDir, type DaemonInfo } from './ipc.js';
 import { atomic } from './mailbox.js';
+import { canonicalRoot, isEphemeralProject, paneCwd } from './projects.js';
 import { clean } from './sensitive.js';
 import { Store } from './store.js';
-import { alive, failure, FlowError, json, PROTOCOL, seconds, success, VERSION, type Invocation, type Reply } from './types.js';
+import { alive, failure, FlowError, json, PROTOCOL, seconds, success, terminal, VERSION, type Invocation, type Reply } from './types.js';
 import { startUiServer, uiSettings } from './ui.js';
 
 const win=process.platform==='win32';
@@ -33,16 +34,41 @@ function acquire(path:string){
   }
   return false;
 }
+function expireProjects(db:Store,now:number){
+  const tasks=new Map(db.tasks().map(task=>[task.task,task]));
+  const pending=db.events(),panes=db.panes(),bound=db.roles().filter(role=>role.binding_mode!=='unbound');
+  const ids=new Set<string>(bound.map(role=>role.project_id)),roots=new Set<string>();
+  const mark=(id?:string,cwd?:string,local=true)=>{
+    if(id)ids.add(id);
+    if(cwd)try{roots.add(canonicalRoot(cwd,local));}catch{/* Unreadable paths cannot be normalized. */}
+  };
+  for(const task of tasks.values())if(!terminal(task.state))mark(task.project_id,task.cwd,!('machine' in task.route));
+  for(const e of pending){
+    const task=tasks.get(e.task);
+    mark(e.project_id??task?.project_id,task?.cwd,!task||!('machine' in task.route));
+  }
+  for(const p of panes){
+    mark(p.project_id,paneCwd(p.agent),!('machine' in p.route));
+    const override=db.projectOverride(p.route,p.agent.pane_id,p.agent.terminal_id);
+    if(override)ids.add(override);
+  }
+  db.pruneProjects(db.projects().filter(p=>!ids.has(p.project_id)&&isEphemeralProject(p,now,86400_000)
+    &&!roots.has(canonicalRoot(p.root))).map(p=>p.project_id));
+}
+
 export async function serve(){
   const root=stateDir(),lock=join(root,'daemon.lock'),path=join(root,'daemon.json'),sockPath=socketPath(root);
   mkdirSync(root,{recursive:true,mode:0o700});
   if(!win)chmodSync(root,0o700);
+  const maintenanceMs=process.env.CHFLOW_MAINTENANCE_MS!==undefined
+    ?seconds(process.env.CHFLOW_MAINTENANCE_MS,600000,0,86400000)
+    :seconds(process.env.CHFLOW_MAINTENANCE_SEC,600,0)*1000;
   if(!acquire(lock))return;
   let db:Store|undefined,engine:Engine|undefined;
   let ui:Awaited<ReturnType<typeof startUiServer>>|undefined;
   let uiError=failure(new FlowError('ui_disabled','The embedded Web UI is disabled.'));
   let closing=false,last=Date.now(),lastActive=Date.now(),keep=0,seq=0;
-  let loop:NodeJS.Timeout|undefined,notify:NodeJS.Timeout|undefined;
+  let loop:NodeJS.Timeout|undefined,notify:NodeJS.Timeout|undefined,maintenance:NodeJS.Timeout|undefined;
   const sockets=new Set<Socket>();
   const subscribers=new Set<Socket>();
   const uiListeners=new Set<()=>void>();
@@ -164,6 +190,7 @@ export async function serve(){
   });
   const close=async(reason:'idle'|'manual'='manual')=>{
     if(loop)clearInterval(loop);
+    if(maintenance)clearInterval(maintenance);
     if(notify)clearTimeout(notify);
     ui?.notifyShutdown(reason);
     if(ui?.hasClients())await new Promise<void>(ok=>setTimeout(ok,40));
@@ -221,6 +248,16 @@ export async function serve(){
       if(noClients||passiveUiOnly){void stop('idle');return;}
       engine!.tick();
     },poll);
+    if(maintenanceMs>0){
+      maintenance=setInterval(()=>{
+        if(closing||!db)return;
+        try{const now=Date.now();db.runRetention(now);expireProjects(db,now);}
+        catch{
+          try{db.audit(null,'retention_failed');}catch{/* A busy database can be retried at the next interval. */}
+        }
+      },maintenanceMs);
+      maintenance.unref();
+    }
     engine.tick();
   }catch(e){await stop();throw e;}
 }

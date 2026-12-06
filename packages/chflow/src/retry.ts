@@ -37,8 +37,8 @@ export function classify(raw:unknown,defaultReason='interrupted'):string {
 }
 export type Recovery = {type:'fallback'}|{type:'scheduled_retry'|'retrying';at:number}|{type:'failed'};
 export function recovery(t:Task,reason:string):Recovery {
-  if(t.fallback.length && (reason==='quota_exhausted'||t.launch.kind==='agy')) return {type:'fallback'};
   if(t.launch.kind==='agy') return {type:'failed'};
+  if(t.fallback.length && reason==='quota_exhausted') return {type:'fallback'};
   if(reason==='quota_exhausted'&&!t.quotaUsed && (t.quotaAt!==undefined||t.quotaDelay!==undefined))
     return {type:'scheduled_retry',at:t.quotaAt??Date.now()+t.quotaDelay!};
   if(t.retries<t.delays.length) return {type:'retrying',at:Date.now()+t.delays[t.retries]};

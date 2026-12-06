@@ -7,31 +7,36 @@ export const commandOptions:Record<string,string>={
   start:'kind name perm workspace_mode readonly resume place worktree base worktree_path trust_repository workspace direction label focus pane cwd model effort provider machine session attended unattended bg timeout matrix channel controller project role',
   adopt:'name perm workspace_mode readonly controller takeover as_controller machine session attended unattended bg matrix channel project role',
   handoff:'to to_machine to_session notify_old machine session',
-  switch:'model effort provider perm workspace_mode readonly restart force auto_restart allow_last machine session timeout attended unattended bg matrix channel',
-  send:'task brief brief_file perm workspace_mode readonly watch wait cwd machine session attended unattended bg model effort provider timeout matrix channel max_retries retry_backoff retry_at retry_after fallback controller project role spawn',
+  switch:'model effort provider perm workspace_mode readonly restart force auto_restart allow_last machine session timeout attended unattended bg matrix channel fresh project',
+  send:'task brief brief_file perm workspace_mode readonly watch wait cwd machine session attended unattended bg model effort provider timeout matrix channel max_retries retry_backoff retry_at retry_after fallback controller project role spawn slot pane parent_task',
   reply:'attempt ok fail question progress note body out file stdin',
   wait:'timeout machine session', watch:'',
-  run:'kind task transport perm workspace_mode readonly bg brief brief_file cwd model effort provider machine session attended unattended timeout matrix channel max_retries retry_backoff retry_at retry_after fallback controller',
+  run:'kind task transport perm workspace_mode readonly bg brief brief_file cwd model effort provider machine session attended unattended timeout matrix channel max_retries retry_backoff retry_at retry_after fallback controller parent_task',
   respond:'expect_visible key text submit_key', inspect:'screen lines diag',
   resume:'brief brief_file attended unattended bg matrix switch max_retries retry_backoff',
   retry:'at after switch max_retries retry_backoff brief brief_file attended unattended bg matrix',
-  finish:'ok fail note attempt', cancel:'close_pane reconcile', list:'all panes machine session project role', health:'all machine session project role',
+  finish:'ok fail note attempt cascade_cancel', cancel:'close_pane reconcile cascade',
+  list:'all panes machine session project role all_projects recent include_audit brief context',
+  health:'all machine session project role all_projects recent include_audit brief context',
   inbox:'machine session', flush:'machine session',
 };
 const roleOptions=new Map([
-  ['list','project global machine session'],
-  ['set','project global desc kind model effort provider channel perm workspace_mode worktree cwd'],
-  ['bind','project pane spawn headless kind model effort provider channel perm workspace_mode worktree cwd controller close_old attended machine session timeout matrix'],
-  ['unbind','project'],['remove','project global'],
+  ['list','project global machine session brief context'],
+  ['set','project global desc kind model effort provider channel perm workspace_mode worktree cwd attended unattended max_retries max_sessions pool_strategy'],
+  ['bind','project pane spawn headless add replace slot kind model effort provider channel perm workspace_mode worktree cwd controller close_old attended unattended max_retries machine session timeout matrix'],
+  ['start','project place pane direction workspace worktree base worktree_path trust_repository label focus cwd add kind model effort provider channel perm workspace_mode attended unattended max_retries controller machine session timeout matrix'],
+  ['unbind','project pane all'],['remove','project global'],
 ]);
 export const roleActionOptions=(action:string)=>roleOptions.get(action);
 const cliOptions=new Map([
-  ['role','project global desc kind model effort provider channel perm workspace_mode worktree cwd pane spawn headless controller close_old attended machine session timeout matrix'],
+  ['role',[...new Set([...roleOptions.values()].flatMap(opts=>opts.split(' ')))].join(' ')],
   ['project','project name cwd'],
-  ['prune','tasks project machine session'],
+  ['audit','task limit'],
+  ['prune','tasks deliveries retries projects audit vacuum dry_run all project machine session'],
+  ['compact','project machine session timeout'],['reset','project machine session timeout attended'],
   ['ui','port host open session machine allow_remote standalone'],
   ['open','port host session machine allow_remote standalone'],
-  ['status','watch session machine project'],['top','session machine project'],
+  ['status','watch session machine project all all_projects recent include_audit brief context'],['top','session machine project'],
   ['approve','key text submit_key'],['perm','perm workspace_mode restart auto_restart force'],
   ['queue','event to to_session to_machine'],['view','turn'],
 ]);
@@ -44,17 +49,22 @@ const operatorOptions=new Map([
   ['ui.queue_consume','event_id'],['ui.queue_drop','event_id'],['ui.queue_reroute','event_id to to_session to_machine'],
   ['ui.cancel_retry',''],['ui.assign_project','project reset machine session'],['ui.project_persist','project name cwd'],['ui.focus_pane','machine session'],
   ['ui.release_pane','machine session'],['ui.cancel_restart','machine session'],
-  ['ui.prune',cliOptions.get('prune')!],
+  ['ui.prune',cliOptions.get('prune')!],['ui.compact',cliOptions.get('compact')!],['ui.reset',cliOptions.get('reset')!],
   ...[...roleOptions].filter(([action])=>action!=='list').map(([action,opts])=>['ui.role.'+action,opts] as const),
 ]);
-const operatorRequired=new Set(['ui.set_perm','ui.terminal','ui.screen','ui.cancel_retry','ui.assign_project','ui.focus_pane','ui.release_pane','ui.cancel_restart']);
+const operatorRequired=new Set(['ui.set_perm','ui.terminal','ui.screen','ui.cancel_retry','ui.assign_project','ui.focus_pane','ui.release_pane','ui.cancel_restart','ui.compact','ui.reset']);
 const operatorOptional=new Set([
   'ui.queue_pause','ui.queue_resume','ui.queue_deliver_now','ui.queue_consume','ui.queue_drop','ui.queue_reroute',
 ]);
-export const flag=(name:string,method?:string)=>booleanOptions.has(name)||name==='worktree'&&(method==='role'||!!method?.includes('role.'));
-const booleanOptions=new Set('readonly takeover as_controller reset notify_old restart auto_restart allow_last watch wait attended unattended bg ok fail question progress stdin screen diag close_pane reconcile all panes enable_respond no_respond trust_repository focus open force allow_remote standalone spawn headless close_old tasks global'.split(' '));
+export const flag=(name:string,method?:string)=>{
+  if(name==='brief'&&method!==undefined&&textCommands.has(method))return false;
+  // role start accepts the same named worktree as start, while role set/bind use a policy flag.
+  if(name==='worktree')return method==='role'||method==='role.set'||method==='role.bind'||method==='ui.role.set'||method==='ui.role.bind';
+  return booleanOptions.has(name);
+};
+const booleanOptions=new Set('readonly takeover as_controller reset notify_old restart auto_restart allow_last watch wait attended unattended bg ok fail question progress stdin screen diag close_pane reconcile all panes enable_respond no_respond trust_repository focus open force allow_remote standalone spawn headless close_old tasks global all_projects include_audit brief context add fresh cascade_cancel cascade deliveries retries projects audit vacuum dry_run'.split(' '));
 const repeatable=new Set(['key','keys']);
-const required=new Set('adopt handoff switch send reply wait watch respond inspect resume retry finish cancel'.split(' '));
+const required=new Set('adopt handoff switch send reply wait watch respond inspect resume retry finish cancel compact reset'.split(' '));
 export const acceptsTarget=(method:string)=>required.has(method)||['start','health','inbox','flush'].includes(method);
 export const requiresTarget=(method:string)=>required.has(method);
 export const allowsExtra=(method:string)=>['start','switch','run'].includes(method);
@@ -85,7 +95,8 @@ export async function invocation(method:string,ctx:Context,target?:string,opts:O
   if(extra&&(!Array.isArray(extra)||extra.some(x=>typeof x!=='string')||!allowsExtra(method)))return syntax('Unexpected native arguments.');
   const allowed=new Set(options.split(' '));
   for(const [k,v] of Object.entries(opts)){
-    const validType=flag(k,method)?typeof v==='boolean':typeof v==='string'||
+    const roleStartWorktree=k==='worktree'&&(method==='role.start'||method==='ui.role.start')&&typeof v==='boolean';
+    const validType=flag(k,method)?typeof v==='boolean':roleStartWorktree||typeof v==='string'||
       (repeatable.has(k)?Array.isArray(v)&&v.length>0&&v.every(x=>typeof x==='string'):typeof v==='number');
     if(!allowed.has(k)||!validType)return syntax('Unexpected option or value.');
     if(typeof v==='number')opts[k]=String(v);
@@ -110,6 +121,7 @@ export async function invocation(method:string,ctx:Context,target?:string,opts:O
 export async function parse(method:string,args:string[],ctx:Context){
   const opts:Opts={},positional:string[]=[];
   let extra:string[]|undefined;
+  let parseMethod=method;
   for(let i=0;i<args.length;i++){
     const token=method==='status'&&args[i]==='-w'?'--watch':args[i];
     if(token==='--'){extra=args.slice(i+1);break;}
@@ -118,7 +130,7 @@ export async function parse(method:string,args:string[],ctx:Context){
       if(!match)return syntax('Invalid option syntax.');
       const key=match[1].replaceAll('-','_');
       if(Object.hasOwn(opts,key)&&!repeatable.has(key))return syntax('An option was supplied twice.');
-      if(flag(key,method)){
+      if(flag(key,parseMethod)){
         if(match[2]!==undefined)return syntax('Flag does not receive a value.');
         opts[key]=true;
       }else{
@@ -132,6 +144,7 @@ export async function parse(method:string,args:string[],ctx:Context){
     }else{
       if(token.startsWith('-'))return syntax('Unexpected positional argument.');
       positional.push(token);
+      if(method==='role'&&positional.length===1&&roleOptions.has(token))parseMethod='role.'+token;
     }
   }
   const [target,value,...rest]=positional;
@@ -146,7 +159,7 @@ export async function parse(method:string,args:string[],ctx:Context){
     return {method:'project.init',inv:await invocation('project.init',ctx,undefined,opts,extra,true)};
   }
   if(method==='role'){
-    if(!target||!roleOptions.has(target))return syntax('Choose role list, set, bind, unbind or remove.');
+    if(!target||!roleOptions.has(target))return syntax('Choose role list, set, bind, start, unbind or remove.');
     const action='role.'+target;
     return {method:action,inv:await invocation(action,ctx,value,opts,extra,true)};
   }

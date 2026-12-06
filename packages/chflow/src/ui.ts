@@ -3,21 +3,26 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { isIP } from 'node:net';
 import { networkInterfaces } from 'node:os';
-import { invocation, roleActionOptions } from './commands.js';
+import { invocation, optionsFor, roleActionOptions } from './commands.js';
 import { missing, route, transient } from './herdr.js';
 import { openPeer, readConfig, requestTimeout, type Peer, type UiInfo } from './ipc.js';
 import { clean } from './sensitive.js';
 import { failure, FlowError, invalid, json, str, success, VERSION, type Context, type Invocation, type Opts, type Reply } from './types.js';
 import { renderUiHtml, type UiBootConfig } from './ui-page.js';
 
+const historyQueries=new Map([
+  ['/api/tasks',{method:'ui.tasks',keys:['project','state','limit']}],
+  ['/api/queue',{method:'ui.queue',keys:['all']}],
+  ['/api/audit',{method:'ui.audit',keys:['limit','task']}],
+]);
 const loopbacks=['127.0.0.1','localhost','::1'];
 const urlHost=(host:string)=>isIP(host)===6?'['+host+']':host;
 const bodyLimit=128*1024;
 const actionOptions=new Map<string,string[]>([
   ['start','kind name perm workspace_mode readonly resume place worktree base worktree_path trust_repository workspace direction label focus pane cwd model effort provider machine session attended timeout matrix channel controller project role'.split(' ')],
-  ['send','task brief perm workspace_mode readonly cwd machine session attended model effort provider timeout matrix channel max_retries retry_backoff retry_at retry_after fallback controller project role spawn'.split(' ')],
-  ['run','kind task transport perm workspace_mode readonly bg brief cwd model effort provider attended timeout matrix channel max_retries retry_backoff retry_at retry_after fallback controller'.split(' ')],
-  ['switch','model effort provider perm workspace_mode readonly restart force auto_restart allow_last machine session timeout attended matrix channel'.split(' ')],
+  ['send','task brief perm workspace_mode readonly cwd machine session attended model effort provider timeout matrix channel max_retries retry_backoff retry_at retry_after fallback controller project role spawn slot pane parent_task'.split(' ')],
+  ['run','kind task transport perm workspace_mode readonly bg brief cwd model effort provider attended timeout matrix channel max_retries retry_backoff retry_at retry_after fallback controller parent_task'.split(' ')],
+  ['switch','model effort provider perm workspace_mode readonly restart force auto_restart allow_last machine session timeout attended matrix channel fresh project'.split(' ')],
   ['adopt','name perm workspace_mode readonly controller takeover as_controller machine session attended matrix channel project role'.split(' ')],
   ['handoff',['to','to_session','to_machine','notify_old','machine','session']],
   ['set_perm',['perm','workspace_mode','auto_restart']],
@@ -27,8 +32,8 @@ const actionOptions=new Map<string,string[]>([
   ['resume',['brief','attended']],
   ['retry',['after','at','switch','max_retries','retry_backoff']],
   ['flush',[]],
-  ['finish',['ok','fail','note','attempt']],
-  ['cancel',['close_pane','reconcile']],
+  ['finish',['ok','fail','note','attempt','cascade_cancel']],
+  ['cancel',['close_pane','reconcile','cascade']],
   ['inspect_screen',['lines']],
   ['queue_pause',[]],
   ['queue_resume',[]],
@@ -41,28 +46,29 @@ const actionOptions=new Map<string,string[]>([
   ['project_persist',['project','name','cwd']],
   ['focus_pane',['machine','session']],
   ['release_pane',['machine','session']],
-  ['prune',['tasks','project','machine','session']],
+  ...['prune','compact','reset'].map(action=>[action,optionsFor(action)!.split(' ')] as [string,string[]]),
   ['daemon_stop',['force']],
-  ...['set','bind','unbind','remove'].map(action=>['role_'+action,roleActionOptions(action)!.split(' ')] as [string,string[]]),
+  ...['set','bind','start','unbind','remove'].map(action=>['role_'+action,roleActionOptions(action)!.split(' ')] as [string,string[]]),
 ]);
 const operatorCommands=new Map([
   ['assign_project','ui.assign_project'],['project_persist','ui.project_persist'],['focus_pane','ui.focus_pane'],['release_pane','ui.release_pane'],['prune','ui.prune'],['daemon_stop','daemon.stop'],
-  ...['set','bind','unbind','remove'].map(action=>['role_'+action,'ui.role.'+action] as const),
-  ['cancel_restart','ui.cancel_restart'],['set_perm','ui.set_perm'],['terminal_control','ui.terminal'],['inspect_screen','ui.screen'],['cancel_retry','ui.cancel_retry'],
+  ...['set','bind','start','unbind','remove'].map(action=>['role_'+action,'ui.role.'+action] as const),
+  ['compact','ui.compact'],['reset','ui.reset'],['cancel_restart','ui.cancel_restart'],['set_perm','ui.set_perm'],['terminal_control','ui.terminal'],['inspect_screen','ui.screen'],['cancel_retry','ui.cancel_retry'],
   ...['queue_pause','queue_resume','queue_deliver_now','queue_consume','queue_drop','queue_reroute'].map(a=>[a,'ui.'+a] as const),
 ]);
 const conflicts=new Set(['active_tasks','attempt_mismatch','block_changed','close_in_progress','delivery_in_flight',
   'expectation_mismatch','identity_changed','no_pane','not_managed','pane_busy','pane_not_ready',
-  'restart_rolled_back','missing_session_id','task_busy','task_inactive','task_terminal','role_busy','role_unbound']);
+  'restart_rolled_back','missing_session_id','task_busy','task_inactive','task_terminal','role_busy','role_unbound','role_already_bound','quota_blocked','trust_required','maintenance_unsupported','role_pool_full','input_draft_present']);
 const record=(o:unknown):o is Record<string,unknown>=>!!o&&typeof o==='object'&&!Array.isArray(o);
 
 function status(reply:Reply){
   const code=reply.error?.code??'';
-  if(reply.ok||reply.exit_code===2)return 200;
+  if(reply.ok)return 200;
   if(code==='auth_required'||code==='invalid_access_token')return 401;
-  if(['forbidden_host','forbidden_origin','invalid_csrf_token','operator_required','compliance_blocked','pane_owned_by_other','readonly_conflict'].includes(code))return 403;
+  if(['forbidden_host','forbidden_origin','invalid_csrf_token','operator_required','compliance_blocked','pane_owned_by_other','task_owned_by_other','readonly_conflict'].includes(code))return 403;
   if(missing.test(code))return 404;
   if(conflicts.has(code))return 409;
+  if(reply.exit_code===2)return 200;
   if(code==='body_too_large'||code==='file_too_large')return 413;
   if(code.startsWith('ipc_')||code==='daemon_unavailable'||transient.test(code))return 503;
   return ['invalid_args','invalid_mailbox','attempt_required','sensitive_input'].includes(code)?400:500;
@@ -263,6 +269,18 @@ export async function startUiServer(settings:UiSettings,ctx:Context,connect:()=>
       throw new FlowError('daemon_unavailable','The Web UI daemon connection is unavailable.');
     if(method==='GET'&&path==='/api/snapshot'){
       respond(res,await snapshot(url.searchParams.get('project')??undefined));
+    }else if(method==='GET'&&historyQueries.has(path)){
+      const read=historyQueries.get(path)!;
+      const params=url.searchParams;
+      if([...params.keys()].some(k=>!read.keys.includes(k)||params.getAll(k).length!==1))
+        return invalid('Unexpected or repeated history query parameter.');
+      const opts:Opts=Object.fromEntries(params);
+      if(params.has('all')){
+        if(params.get('all')!=='1')return invalid('Expected all=1.');
+        opts.all=true;
+      }
+      res.setHeader('Cache-Control','no-store');
+      respond(res,await backend.call(read.method,{ctx,opts}));
     }else if(method==='GET'&&path==='/api/events'){
       res.writeHead(200,{'Content-Type':'text/event-stream; charset=utf-8','Cache-Control':'no-cache, no-transform','Connection':'keep-alive'});
       res.flushHeaders();
